@@ -15,7 +15,10 @@
 
 package prober
 
-import "errors"
+import (
+	"errors"
+	"syscall"
+)
 
 func setIPv6DontFragment(uintptr) error {
 	return errors.New("don't fragment is not supported for IPv6 on this platform")
@@ -24,4 +27,14 @@ func setIPv6DontFragment(uintptr) error {
 // setIPv4DontFragment is a no-op here: DF is set in the IPv4 header we write.
 func setIPv4DontFragment(uintptr) error {
 	return nil
+}
+
+// Unprivileged don't fragment is only implemented for Linux; other platforms
+// use the raw socket.
+func enableUnprivilegedDontFragment(syscall.Conn, bool) error {
+	return errors.ErrUnsupported
+}
+
+func readTooBigError(syscall.Conn) (mtu int, router string) {
+	return 0, ""
 }

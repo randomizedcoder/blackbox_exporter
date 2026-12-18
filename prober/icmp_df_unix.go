@@ -15,7 +15,12 @@
 
 package prober
 
-import "golang.org/x/sys/unix"
+import (
+	"errors"
+	"syscall"
+
+	"golang.org/x/sys/unix"
+)
 
 // setIPv6DontFragment stops the kernel fragmenting outgoing IPv6 packets.
 func setIPv6DontFragment(fd uintptr) error {
@@ -25,4 +30,14 @@ func setIPv6DontFragment(fd uintptr) error {
 // setIPv4DontFragment is a no-op here: DF is set in the IPv4 header we write.
 func setIPv4DontFragment(uintptr) error {
 	return nil
+}
+
+// Unprivileged don't fragment is only implemented for Linux; other platforms
+// use the raw socket.
+func enableUnprivilegedDontFragment(syscall.Conn, bool) error {
+	return errors.ErrUnsupported
+}
+
+func readTooBigError(syscall.Conn) (mtu int, router string) {
+	return 0, ""
 }
