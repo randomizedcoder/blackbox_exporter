@@ -401,11 +401,17 @@ validate_additional_rrs:
 # The source IP address.
 [ source_ip_address: <string> ]
 
-# Set the DF-bit in the IP-header. Only works with ip4, on *nix systems and
-# requires raw sockets (i.e. root or CAP_NET_RAW on Linux).
+# Don't let the packet be fragmented: sets the DF bit for ip4, and stops the
+# kernel fragmenting ip6. Only works on *nix systems and requires raw sockets
+# (i.e. root or CAP_NET_RAW on Linux). When the probe is too big for the path,
+# it fails immediately with probe_icmp_packet_too_big set to 1, and
+# probe_icmp_path_mtu_bytes holds the next-hop MTU the router reported.
 [ dont_fragment: <boolean> | default = false ]
 
-# The size of the payload.
+# The size of the echo payload, in the range [0, 65507]. The packet on the
+# wire is payload_size + 28 bytes for ip4 and payload_size + 48 bytes for
+# ip6, so with dont_fragment a payload_size of 1472 (ip4) or 1452 (ip6)
+# checks that a 1500 byte MTU is available on the path.
 [ payload_size: <int> ]
 
 # TTL of outbound packets. Value must be in the range [0, 255]. Can be used

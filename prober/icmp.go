@@ -16,11 +16,14 @@ package prober
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
+	"errors"
 	"log/slog"
 	"math/rand/v2"
 	"net"
 	"runtime"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -62,6 +65,7 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 		replyType       icmp.Type
 		icmpConn        *icmp.PacketConn
 		v4RawConn       *ipv4.RawConn
+		v6DFConn        *ipv6.PacketConn
 		hopLimitFlagSet = true
 
 		durationGaugeVec = prometheus.NewGaugeVec(prometheus.GaugeOpts{
@@ -80,6 +84,18 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 	}
 
 	registry.MustRegister(durationGaugeVec)
+
+	// tooBig records whether the probe was too large for the path: a router
+	// reported "fragmentation needed" / "packet too big", or the local
+	// interface MTU refused the send. Only meaningful with dont_fragment.
+	var tooBigGauge prometheus.Gauge
+	if module.ICMP.DontFragment {
+		tooBigGauge = prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "probe_icmp_packet_too_big",
+			Help: "Whether the don't-fragment probe was too big for the path (1) or not (0)",
+		})
+		registry.MustRegister(tooBigGauge)
+	}
 
 	dstIPAddr, lookupTime, err := chooseProtocol(ctx, module.ICMP.IPProtocol, module.ICMP.IPProtocolFallback, target, registry, logger)
 	if err != nil {
@@ -112,28 +128,52 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 			srcIP = net.ParseIP("::")
 		}
 
-		if tryUnprivileged {
-			// "udp" here means unprivileged -- not the protocol "udp".
-			icmpConn, err = icmp.ListenPacket("udp6", srcIP.String())
+		if module.ICMP.DontFragment {
+			// As for IPv4, don't fragment needs a privileged socket: the socket
+			// option has to be set on the fd, which icmp.ListenPacket hides.
+			lc := net.ListenConfig{Control: func(_, _ string, c syscall.RawConn) error {
+				var serr error
+				if err := c.Control(func(fd uintptr) { serr = setIPv6DontFragment(fd) }); err != nil {
+					return err
+				}
+				return serr
+			}}
+			netConn, err := lc.ListenPacket(ctx, "ip6:ipv6-icmp", srcIP.String())
 			if err != nil {
-				logger.Debug("Unable to do unprivileged listen on socket, will attempt privileged", "err", err)
-			} else {
-				privileged = false
-			}
-		}
-
-		if privileged {
-			icmpConn, err = icmp.ListenPacket("ip6:ipv6-icmp", srcIP.String())
-			if err != nil {
-				logger.Error("Error listening to socket", "err", err)
+				logger.Error("Error listening to socket with don't fragment", "err", err)
 				return
 			}
-		}
-		defer icmpConn.Close()
+			defer netConn.Close()
+			v6DFConn = ipv6.NewPacketConn(netConn)
 
-		if err := icmpConn.IPv6PacketConn().SetControlMessage(ipv6.FlagHopLimit, true); err != nil {
-			logger.Debug("Failed to set Control Message for retrieving Hop Limit", "err", err)
-			hopLimitFlagSet = false
+			if err := v6DFConn.SetControlMessage(ipv6.FlagHopLimit, true); err != nil {
+				logger.Debug("Failed to set Control Message for retrieving Hop Limit", "err", err)
+				hopLimitFlagSet = false
+			}
+		} else {
+			if tryUnprivileged {
+				// "udp" here means unprivileged -- not the protocol "udp".
+				icmpConn, err = icmp.ListenPacket("udp6", srcIP.String())
+				if err != nil {
+					logger.Debug("Unable to do unprivileged listen on socket, will attempt privileged", "err", err)
+				} else {
+					privileged = false
+				}
+			}
+
+			if privileged {
+				icmpConn, err = icmp.ListenPacket("ip6:ipv6-icmp", srcIP.String())
+				if err != nil {
+					logger.Error("Error listening to socket", "err", err)
+					return
+				}
+			}
+			defer icmpConn.Close()
+
+			if err := icmpConn.IPv6PacketConn().SetControlMessage(ipv6.FlagHopLimit, true); err != nil {
+				logger.Debug("Failed to set Control Message for retrieving Hop Limit", "err", err)
+				hopLimitFlagSet = false
+			}
 		}
 	} else {
 		requestType = ipv4.ICMPTypeEcho
@@ -146,7 +186,14 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 		if module.ICMP.DontFragment {
 			// If the user has set the don't fragment option we cannot use unprivileged
 			// sockets as it is not possible to set IP header level options.
-			netConn, err := net.ListenPacket("ip4:icmp", srcIP.String())
+			lc := net.ListenConfig{Control: func(_, _ string, c syscall.RawConn) error {
+				var serr error
+				if err := c.Control(func(fd uintptr) { serr = setIPv4DontFragment(fd) }); err != nil {
+					return err
+				}
+				return serr
+			}}
+			netConn, err := lc.ListenPacket(ctx, "ip4:icmp", srcIP.String())
 			if err != nil {
 				logger.Error("Error listening to socket", "err", err)
 				return
@@ -208,6 +255,7 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 		Seq:  int(getICMPSequence()),
 		Data: data,
 	}
+	sentID, sentSeq := body.ID, body.Seq
 	logger.Debug("Creating ICMP packet", "seq", body.Seq, "id", body.ID)
 	wm := icmp.Message{
 		Type: requestType,
@@ -238,6 +286,12 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 			}
 		}
 		_, err = icmpConn.WriteTo(wb, dst)
+	} else if v6DFConn != nil {
+		if module.ICMP.TTL > 0 {
+			logger.Debug("Setting TTL (IPv6 don't fragment)", "ttl", module.ICMP.TTL)
+			v6DFConn.SetHopLimit(module.ICMP.TTL)
+		}
+		_, err = v6DFConn.WriteTo(wb, nil, dst)
 	} else {
 		ttl := config.DefaultICMPTTL
 		if module.ICMP.TTL > 0 {
@@ -260,6 +314,11 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 		err = v4RawConn.WriteTo(header, wb, nil)
 	}
 	if err != nil {
+		if tooBigGauge != nil && errors.Is(err, syscall.EMSGSIZE) {
+			tooBigGauge.Set(1)
+			logger.Warn("Packet exceeds the local interface MTU", "size", len(wb), "err", err)
+			return
+		}
 		logger.Warn("Error writing to socket", "err", err)
 		return
 	}
@@ -289,6 +348,8 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 	deadline, _ := ctx.Deadline()
 	if icmpConn != nil {
 		err = icmpConn.SetReadDeadline(deadline)
+	} else if v6DFConn != nil {
+		err = v6DFConn.SetReadDeadline(deadline)
 	} else {
 		err = v4RawConn.SetReadDeadline(deadline)
 	}
@@ -305,7 +366,11 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 
 		if dstIPAddr.IP.To4() == nil {
 			var cm *ipv6.ControlMessage
-			n, cm, peer, err = icmpConn.IPv6PacketConn().ReadFrom(rb)
+			if v6DFConn != nil {
+				n, cm, peer, err = v6DFConn.ReadFrom(rb)
+			} else {
+				n, cm, peer, err = icmpConn.IPv6PacketConn().ReadFrom(rb)
+			}
 			// HopLimit == 0 is valid for IPv6, although go initialize it as 0.
 			if cm != nil && hopLimitFlagSet {
 				hopLimit = float64(cm.HopLimit)
@@ -341,6 +406,23 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 			logger.Error("Error reading from socket", "err", err)
 			continue
 		}
+		if tooBigGauge != nil {
+			// The error comes from a router on the path, not from the target,
+			// so check for it before filtering on the peer address.
+			if mtu, ok := parseTooBig(rb[:n], dstIPAddr.IP.To4() == nil, dstIPAddr.IP, sentID, sentSeq, idUnknown); ok {
+				tooBigGauge.Set(1)
+				if mtu > 0 {
+					pathMTUGauge := prometheus.NewGauge(prometheus.GaugeOpts{
+						Name: "probe_icmp_path_mtu_bytes",
+						Help: "Next-hop MTU reported by the router that refused the don't-fragment probe",
+					})
+					registry.MustRegister(pathMTUGauge)
+					pathMTUGauge.Set(float64(mtu))
+				}
+				logger.Warn("Packet too big for the path", "router", peer.String(), "mtu", mtu, "size", len(wb))
+				return false
+			}
+		}
 		if peer.String() != dst.String() {
 			continue
 		}
@@ -365,4 +447,62 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 			return true
 		}
 	}
+}
+
+// parseTooBig reports whether msg is an ICMP "fragmentation needed" (IPv4,
+// type 3 code 4) or ICMPv6 "packet too big" (type 2) error about the echo
+// request we sent to dst with the given id and seq. mtu is the next-hop MTU
+// the router reported; 0 means it didn't say (pre-RFC 1191 routers).
+func parseTooBig(msg []byte, v6 bool, dst net.IP, id, seq int, idUnknown bool) (mtu int, ok bool) {
+	// Outer ICMP header is 8 bytes; the offending packet follows.
+	if len(msg) < 8 {
+		return 0, false
+	}
+	var inner []byte
+	var echoType byte
+	if v6 {
+		if msg[0] != byte(ipv6.ICMPTypePacketTooBig) {
+			return 0, false
+		}
+		mtu = int(binary.BigEndian.Uint32(msg[4:8]))
+		inner = msg[8:]
+		// Fixed IPv6 header: next header at 6, destination at 24..40.
+		if len(inner) < ipv6.HeaderLen || inner[0]>>4 != 6 || inner[6] != 58 {
+			return 0, false
+		}
+		if !net.IP(inner[24:40]).Equal(dst) {
+			return 0, false
+		}
+		inner = inner[ipv6.HeaderLen:]
+		echoType = byte(ipv6.ICMPTypeEchoRequest)
+	} else {
+		if msg[0] != byte(ipv4.ICMPTypeDestinationUnreachable) || msg[1] != 4 {
+			return 0, false
+		}
+		mtu = int(binary.BigEndian.Uint16(msg[6:8]))
+		inner = msg[8:]
+		if len(inner) < ipv4.HeaderLen || inner[0]>>4 != 4 {
+			return 0, false
+		}
+		ihl := int(inner[0]&0x0f) * 4
+		if ihl < ipv4.HeaderLen || len(inner) < ihl || inner[9] != 1 {
+			return 0, false
+		}
+		if !net.IP(inner[16:20]).Equal(dst) {
+			return 0, false
+		}
+		inner = inner[ihl:]
+		echoType = byte(ipv4.ICMPTypeEcho)
+	}
+	// Routers must quote at least the 8-byte ICMP echo header.
+	if len(inner) < 8 || inner[0] != echoType {
+		return 0, false
+	}
+	if !idUnknown && int(binary.BigEndian.Uint16(inner[4:6])) != id {
+		return 0, false
+	}
+	if int(binary.BigEndian.Uint16(inner[6:8])) != seq {
+		return 0, false
+	}
+	return mtu, true
 }
