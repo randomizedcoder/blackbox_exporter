@@ -16,11 +16,13 @@ package prober
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"math/rand/v2"
 	"net"
 	"runtime"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -175,6 +177,9 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 			logger.Error("Error setting don't fragment", "err", err)
 			return
 		}
+		if err := enableErrorQueue(sock, v6); err != nil {
+			logger.Debug("Cannot get ICMP errors from the socket. A packet too big for the path will time out.", "err", err)
+		}
 	}
 
 	var dst net.Addr = dstIPAddr
@@ -284,6 +289,15 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 		if err != nil {
 			if nerr, ok := err.(net.Error); ok && nerr.Timeout() {
 				logger.Warn("Timeout reading from socket", "err", err)
+				return
+			}
+			// With the error queue enabled, a queued ICMP error fails the read.
+			if module.ICMP.DontFragment && errors.Is(err, syscall.EMSGSIZE) {
+				mtu, router, ok := readTooBig(sock, dstIPAddr.IP, body.Seq)
+				if !ok {
+					continue
+				}
+				logger.Warn("Packet too big for the path", "router", router, "mtu", mtu)
 				return
 			}
 			logger.Error("Error reading from socket", "err", err)

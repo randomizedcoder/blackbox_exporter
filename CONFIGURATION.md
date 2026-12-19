@@ -404,6 +404,8 @@ validate_additional_rrs:
 # Don't let the packet be fragmented: sets the DF-bit in the IP-header for
 # ip4, and stops the sender fragmenting for ip6. Only works on Linux, macOS
 # and FreeBSD.
+# On Linux a probe that is too big for the path fails without waiting for the
+# timeout.
 [ dont_fragment: <boolean> | default = false ]
 
 # The size of the payload.

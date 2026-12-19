@@ -159,7 +159,8 @@ func TestICMPPathMTU(t *testing.T) {
 	cases := slices.Concat(
 		onEach("at path mtu", pathMTU, true, probeCase{want: 1}),
 		// The router's reply makes the exporter's kernel cache a path MTU of 1400.
-		onEach("over path mtu", 1500, true, probeCase{want: 0, wantLog: "Timeout reading from socket"}),
+		onEach("over path mtu", 1500, true, probeCase{want: 0, wantLog: "Packet too big for the path"}),
+		onEach("one byte over path mtu", pathMTU+1, true, probeCase{want: 0, wantLog: "Packet too big for the path"}),
 		onEach("over path mtu may fragment", 1500, false, probeCase{want: 1}),
 	)
 
