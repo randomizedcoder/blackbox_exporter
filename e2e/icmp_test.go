@@ -92,6 +92,24 @@ func TestICMP(t *testing.T) {
 			metrics: []metricWant{{name: "probe_ip_protocol", value: 4}, {name: "probe_icmp_packet_too_big", value: 0}},
 		},
 		{
+			prober:  "icmp",
+			name:    "ipv6 dont fragment",
+			target:  "testserver",
+			module:  `{preferred_ip_protocol: ip6, ip_protocol_fallback: false, dont_fragment: true}`,
+			want:    1,
+			metrics: []metricWant{{name: "probe_ip_protocol", value: 6}, {name: "probe_icmp_packet_too_big", value: 0}},
+		},
+		{
+			prober:     "icmp",
+			name:       "ipv6 raw socket as nobody",
+			exporter:   "nobody",
+			dockerArgs: []string{"--user", "nobody"},
+			target:     "testserver",
+			module:     `{preferred_ip_protocol: ip6, ip_protocol_fallback: false, dont_fragment: true}`,
+			want:       0,
+			wantLog:    "operation not permitted",
+		},
+		{
 			prober:     "icmp",
 			name:       "raw socket as nobody",
 			exporter:   "nobody",
@@ -127,14 +145,18 @@ const (
 //	exporter --(1500)--> router --(1400)--> target
 //
 // All three are on the default network. The exporter reaches the target's extra addresses through the router,
-// so a packet over 1400 bytes with don't fragment set makes the router answer with fragmentation needed.
+// so a packet over 1400 bytes with don't fragment set makes the router answer with fragmentation needed (IPv4)
+// or packet too big (IPv6).
 func TestICMPPathMTU(t *testing.T) {
-	const v4 = `preferred_ip_protocol: ip4, dont_fragment: true`
+	const (
+		v4 = `preferred_ip_protocol: ip4, dont_fragment: true`
+		v6 = `preferred_ip_protocol: ip6, ip_protocol_fallback: false, dont_fragment: true`
+	)
 	tooBig := []metricWant{{name: "probe_icmp_packet_too_big", value: 1}, {name: "probe_icmp_next_hop_mtu_bytes", value: pathMTU}}
 	fits := []metricWant{{name: "probe_icmp_packet_too_big", value: 0}}
 	admin := []string{"--cap-add", "NET_ADMIN"}
 
-	// payload_size is the packet size less the 28 bytes of IP and ICMP headers.
+	// payload_size is the packet size less the IP and ICMP headers: 28 bytes for IPv4 and 48 for IPv6.
 	cases := []probeCase{
 		{
 			prober: "icmp", name: "ipv4 over path mtu", dockerArgs: admin, target: pathMTUTargetV4,
@@ -164,12 +186,37 @@ func TestICMPPathMTU(t *testing.T) {
 			module: `{preferred_ip_protocol: ip4, payload_size: 1472}`,
 			want:   1,
 		},
+		{
+			prober: "icmp", name: "ipv6 over path mtu", dockerArgs: admin, target: pathMTUTargetV6,
+			module: `{` + v6 + `, payload_size: 1452}`,
+			want:   0, wantLog: "Packet too big for the path", metrics: tooBig,
+		},
+		{
+			prober: "icmp", name: "ipv6 over path mtu again", dockerArgs: admin, target: pathMTUTargetV6,
+			module: `{` + v6 + `, payload_size: 1452}`,
+			want:   0, wantLog: "Packet too big for the path", metrics: tooBig,
+		},
+		{
+			prober: "icmp", name: "ipv6 one byte over path mtu", dockerArgs: admin, target: pathMTUTargetV6,
+			module: `{` + v6 + `, payload_size: 1353}`,
+			want:   0, wantLog: "Packet too big for the path", metrics: tooBig,
+		},
+		{
+			prober: "icmp", name: "ipv6 at path mtu", dockerArgs: admin, target: pathMTUTargetV6,
+			module: `{` + v6 + `, payload_size: 1352}`,
+			want:   1, metrics: fits,
+		},
 	}
 	// These run after the router's MTU is back at 1500. The kernel still has 1400 cached, which the prober must ignore.
 	raised := []probeCase{
 		{
 			prober: "icmp", name: "ipv4 after path mtu raised", dockerArgs: admin, target: pathMTUTargetV4,
 			module: `{` + v4 + `, payload_size: 1472}`,
+			want:   1, metrics: fits,
+		},
+		{
+			prober: "icmp", name: "ipv6 after path mtu raised", dockerArgs: admin, target: pathMTUTargetV6,
+			module: `{` + v6 + `, payload_size: 1452}`,
 			want:   1, metrics: fits,
 		},
 	}

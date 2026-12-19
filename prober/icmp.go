@@ -117,7 +117,8 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 			srcIP = net.ParseIP("::")
 		}
 
-		if tryUnprivileged {
+		// Don't fragment needs a raw socket, as only that receives the router's "packet too big" reply.
+		if tryUnprivileged && !module.ICMP.DontFragment {
 			// "udp" here means unprivileged -- not the protocol "udp".
 			icmpConn, err = icmp.ListenPacket("udp6", srcIP.String())
 			if err != nil {
@@ -135,6 +136,14 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 			}
 		}
 		defer icmpConn.Close()
+
+		if module.ICMP.DontFragment {
+			if err := controlFD(icmpConn.IPv6PacketConn().PacketConn, setIPv6DontFragment); err != nil {
+				logger.Error("Error setting don't fragment on socket", "err", err)
+				return
+			}
+			tooBigGauge = newTooBigGauge(registry)
+		}
 
 		if err := icmpConn.IPv6PacketConn().SetControlMessage(ipv6.FlagHopLimit, true); err != nil {
 			logger.Debug("Failed to set Control Message for retrieving Hop Limit", "err", err)
@@ -172,11 +181,7 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 			}
 			defer v4RawConn.Close()
 
-			tooBigGauge = prometheus.NewGauge(prometheus.GaugeOpts{
-				Name: "probe_icmp_packet_too_big",
-				Help: "Whether the don't fragment probe was too big for the path (1) or not (0)",
-			})
-			registry.MustRegister(tooBigGauge)
+			tooBigGauge = newTooBigGauge(registry)
 
 			if err := v4RawConn.SetControlMessage(ipv4.FlagTTL, true); err != nil {
 				logger.Debug("Failed to set Control Message for retrieving TTL", "err", err)
@@ -239,8 +244,11 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 		logger.Error("Error marshalling packet", "err", err)
 		return
 	}
-	// The size on the wire of a don't fragment probe, which is IPv4 only and has no IP options.
+	// The size on the wire, as the probe has no IP options or extension headers.
 	packetSize := ipv4.HeaderLen + len(wb)
+	if dstIPAddr.IP.To4() == nil {
+		packetSize = ipv6.HeaderLen + len(wb)
+	}
 
 	durationGaugeVec.WithLabelValues("setup").Add(time.Since(setupStart).Seconds())
 	logger.Debug("Writing out packet")
@@ -369,7 +377,11 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 		}
 		if tooBigGauge != nil {
 			// The error comes from a router on the path, so check for it before the peer filter drops it.
-			if mtu, ok := parseFragNeeded(rb[:n], dstIPAddr.IP, sentID, sentSeq); ok {
+			parse := parseFragNeeded
+			if dstIPAddr.IP.To4() == nil {
+				parse = parsePacketTooBig
+			}
+			if mtu, ok := parse(rb[:n], dstIPAddr.IP, sentID, sentSeq); ok {
 				tooBigGauge.Set(1)
 				if validNextHopMTU(mtu, packetSize) {
 					nextHopMTUGauge := prometheus.NewGauge(prometheus.GaugeOpts{
@@ -432,6 +444,23 @@ func parseFragNeeded(msg []byte, dst net.IP, id, seq int) (mtu int, ok bool) {
 	return int(binary.BigEndian.Uint16(msg[6:8])), true
 }
 
+// parsePacketTooBig is parseFragNeeded for ICMPv6, where the error is "packet too big" (type 2).
+func parsePacketTooBig(msg []byte, dst net.IP, id, seq int) (mtu int, ok bool) {
+	if len(msg) < 8 || msg[0] != byte(ipv6.ICMPTypePacketTooBig) {
+		return 0, false
+	}
+	inner := msg[8:]
+	// Byte 6 is the next header and bytes 24 to 40 the destination.
+	if len(inner) < ipv6.HeaderLen || inner[0]>>4 != 6 || inner[6] != 58 || !net.IP(inner[24:40]).Equal(dst) {
+		return 0, false
+	}
+	if !isEchoRequest(inner[ipv6.HeaderLen:], byte(ipv6.ICMPTypeEchoRequest), id, seq) {
+		return 0, false
+	}
+	// The field is 32 bits. validNextHopMTU drops a value that is larger than the packet, or negative on a 32-bit platform.
+	return int(binary.BigEndian.Uint32(msg[4:8])), true
+}
+
 // isEchoRequest reports whether b starts with the header of the echo request with the given type, id and seq.
 // A router quotes at least these 8 bytes of the packet it refused.
 func isEchoRequest(b []byte, typ byte, id, seq int) bool {
@@ -444,4 +473,30 @@ func isEchoRequest(b []byte, typ byte, id, seq int) bool {
 // The value comes from the network, so anything else is not exported.
 func validNextHopMTU(mtu, size int) bool {
 	return mtu > 0 && mtu < size
+}
+
+func newTooBigGauge(registry *prometheus.Registry) prometheus.Gauge {
+	g := prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "probe_icmp_packet_too_big",
+		Help: "Whether the don't fragment probe was too big for the path (1) or not (0)",
+	})
+	registry.MustRegister(g)
+	return g
+}
+
+// controlFD runs f on the file descriptor of c.
+func controlFD(c any, f func(fd uintptr) error) error {
+	sc, ok := c.(syscall.Conn)
+	if !ok {
+		return errors.ErrUnsupported
+	}
+	rc, err := sc.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var ferr error
+	if err := rc.Control(func(fd uintptr) { ferr = f(fd) }); err != nil {
+		return err
+	}
+	return ferr
 }

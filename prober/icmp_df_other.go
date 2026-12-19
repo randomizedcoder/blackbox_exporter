@@ -11,11 +11,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build !linux
+//go:build !unix
 
 package prober
+
+import "errors"
 
 // ignoreCachedPathMTU does nothing here: the option is specific to Linux.
 func ignoreCachedPathMTU(uintptr) error {
 	return nil
+}
+
+// setIPv6DontFragment fails, as the config rejects dont_fragment on Windows.
+func setIPv6DontFragment(uintptr) error {
+	return errors.ErrUnsupported
 }

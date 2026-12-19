@@ -23,3 +23,9 @@ import "syscall"
 func ignoreCachedPathMTU(fd uintptr) error {
 	return syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IP, syscall.IP_MTU_DISCOVER, syscall.IP_PMTUDISC_PROBE)
 }
+
+// setIPv6DontFragment stops the kernel fragmenting the socket's packets.
+// IPV6_PMTUDISC_PROBE also ignores the cached path MTU, as IP_PMTUDISC_PROBE does for IPv4.
+func setIPv6DontFragment(fd uintptr) error {
+	return syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IPV6, syscall.IPV6_MTU_DISCOVER, syscall.IPV6_PMTUDISC_PROBE)
+}

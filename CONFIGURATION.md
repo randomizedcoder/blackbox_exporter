@@ -401,8 +401,9 @@ validate_additional_rrs:
 # The source IP address.
 [ source_ip_address: <string> ]
 
-# Set the DF-bit in the IP-header. Only works with ip4, on *nix systems and
-# requires raw sockets (i.e. root or CAP_NET_RAW on Linux).
+# Don't let the packet be fragmented: sets the DF-bit in the IP-header for
+# ip4, and stops the sender fragmenting for ip6. Only works on *nix systems
+# and requires raw sockets (i.e. root or CAP_NET_RAW on Linux).
 # A probe that is too big for the path fails without waiting for the timeout,
 # with probe_icmp_packet_too_big set to 1. probe_icmp_next_hop_mtu_bytes is
 # the MTU the router reported, when it reported a valid one.
