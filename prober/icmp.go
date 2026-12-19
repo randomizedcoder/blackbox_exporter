@@ -16,6 +16,8 @@ package prober
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
+	"errors"
 	"log/slog"
 	"math/rand/v2"
 	"net"
@@ -64,6 +66,8 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 		icmpConn        *icmp.PacketConn
 		v4RawConn       *ipv4.RawConn
 		hopLimitFlagSet = true
+		// tooBigGauge is nil unless the probe sets don't fragment.
+		tooBigGauge prometheus.Gauge
 
 		durationGaugeVec = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "probe_icmp_duration_seconds",
@@ -168,6 +172,12 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 			}
 			defer v4RawConn.Close()
 
+			tooBigGauge = prometheus.NewGauge(prometheus.GaugeOpts{
+				Name: "probe_icmp_packet_too_big",
+				Help: "Whether the don't fragment probe was too big for the path (1) or not (0)",
+			})
+			registry.MustRegister(tooBigGauge)
+
 			if err := v4RawConn.SetControlMessage(ipv4.FlagTTL, true); err != nil {
 				logger.Debug("Failed to set Control Message for retrieving TTL", "err", err)
 				hopLimitFlagSet = false
@@ -216,6 +226,7 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 		Seq:  int(getICMPSequence()),
 		Data: data,
 	}
+	sentID, sentSeq := body.ID, body.Seq
 	logger.Debug("Creating ICMP packet", "seq", body.Seq, "id", body.ID)
 	wm := icmp.Message{
 		Type: requestType,
@@ -228,6 +239,8 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 		logger.Error("Error marshalling packet", "err", err)
 		return
 	}
+	// The size on the wire of a don't fragment probe, which is IPv4 only and has no IP options.
+	packetSize := ipv4.HeaderLen + len(wb)
 
 	durationGaugeVec.WithLabelValues("setup").Add(time.Since(setupStart).Seconds())
 	logger.Debug("Writing out packet")
@@ -268,6 +281,11 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 		err = v4RawConn.WriteTo(header, wb, nil)
 	}
 	if err != nil {
+		if tooBigGauge != nil && errors.Is(err, syscall.EMSGSIZE) {
+			tooBigGauge.Set(1)
+			logger.Warn("Packet exceeds the local interface MTU", "size", packetSize, "err", err)
+			return
+		}
 		logger.Warn("Error writing to socket", "err", err)
 		return
 	}
@@ -349,6 +367,22 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 			logger.Error("Error reading from socket", "err", err)
 			continue
 		}
+		if tooBigGauge != nil {
+			// The error comes from a router on the path, so check for it before the peer filter drops it.
+			if mtu, ok := parseFragNeeded(rb[:n], dstIPAddr.IP, sentID, sentSeq); ok {
+				tooBigGauge.Set(1)
+				if validNextHopMTU(mtu, packetSize) {
+					nextHopMTUGauge := prometheus.NewGauge(prometheus.GaugeOpts{
+						Name: "probe_icmp_next_hop_mtu_bytes",
+						Help: "Next-hop MTU reported by the router that refused the don't fragment probe",
+					})
+					registry.MustRegister(nextHopMTUGauge)
+					nextHopMTUGauge.Set(float64(mtu))
+				}
+				logger.Warn("Packet too big for the path", "router", peer.String(), "mtu", mtu, "size", packetSize)
+				return false
+			}
+		}
 		if peer.String() != dst.String() {
 			continue
 		}
@@ -373,4 +407,41 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 			return true
 		}
 	}
+}
+
+// parseFragNeeded reports whether msg is an ICMP "fragmentation needed" error (type 3 code 4)
+// about the echo request sent to dst with the given id and seq.
+// mtu is the next-hop MTU the router reported. It is 0 when the router did not say, as before RFC 1191.
+func parseFragNeeded(msg []byte, dst net.IP, id, seq int) (mtu int, ok bool) {
+	// The ICMP header is 8 bytes. The start of the refused packet follows.
+	if len(msg) < 8 || msg[0] != byte(ipv4.ICMPTypeDestinationUnreachable) || msg[1] != 4 {
+		return 0, false
+	}
+	inner := msg[8:]
+	if len(inner) < ipv4.HeaderLen || inner[0]>>4 != 4 {
+		return 0, false
+	}
+	ihl := int(inner[0]&0x0f) * 4
+	// Byte 9 is the protocol and bytes 16 to 20 the destination.
+	if ihl < ipv4.HeaderLen || len(inner) < ihl || inner[9] != 1 || !net.IP(inner[16:20]).Equal(dst) {
+		return 0, false
+	}
+	if !isEchoRequest(inner[ihl:], byte(ipv4.ICMPTypeEcho), id, seq) {
+		return 0, false
+	}
+	return int(binary.BigEndian.Uint16(msg[6:8])), true
+}
+
+// isEchoRequest reports whether b starts with the header of the echo request with the given type, id and seq.
+// A router quotes at least these 8 bytes of the packet it refused.
+func isEchoRequest(b []byte, typ byte, id, seq int) bool {
+	return len(b) >= 8 && b[0] == typ &&
+		int(binary.BigEndian.Uint16(b[4:6])) == id &&
+		int(binary.BigEndian.Uint16(b[6:8])) == seq
+}
+
+// validNextHopMTU reports whether a router could have refused a packet of size bytes for the MTU it reported.
+// The value comes from the network, so anything else is not exported.
+func validNextHopMTU(mtu, size int) bool {
+	return mtu > 0 && mtu < size
 }

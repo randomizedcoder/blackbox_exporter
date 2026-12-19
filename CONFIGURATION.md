@@ -403,6 +403,9 @@ validate_additional_rrs:
 
 # Set the DF-bit in the IP-header. Only works with ip4, on *nix systems and
 # requires raw sockets (i.e. root or CAP_NET_RAW on Linux).
+# A probe that is too big for the path fails without waiting for the timeout,
+# with probe_icmp_packet_too_big set to 1. probe_icmp_next_hop_mtu_bytes is
+# the MTU the router reported, when it reported a valid one.
 [ dont_fragment: <boolean> | default = false ]
 
 # The size of the payload.

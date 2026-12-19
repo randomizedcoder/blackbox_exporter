@@ -89,7 +89,7 @@ func TestICMP(t *testing.T) {
 			target:  "testserver",
 			module:  `{preferred_ip_protocol: ip4, dont_fragment: true}`,
 			want:    1,
-			metrics: []metricWant{{name: "probe_ip_protocol", value: 4}},
+			metrics: []metricWant{{name: "probe_ip_protocol", value: 4}, {name: "probe_icmp_packet_too_big", value: 0}},
 		},
 		{
 			prober:     "icmp",
@@ -109,6 +109,7 @@ func TestICMP(t *testing.T) {
 			module:  `{preferred_ip_protocol: ip4, dont_fragment: true, payload_size: 1500}`,
 			want:    0,
 			wantLog: "message too long",
+			metrics: []metricWant{{name: "probe_icmp_packet_too_big", value: 1}},
 		},
 	})
 }
@@ -129,20 +130,33 @@ const (
 // so a packet over 1400 bytes with don't fragment set makes the router answer with fragmentation needed.
 func TestICMPPathMTU(t *testing.T) {
 	const v4 = `preferred_ip_protocol: ip4, dont_fragment: true`
+	tooBig := []metricWant{{name: "probe_icmp_packet_too_big", value: 1}, {name: "probe_icmp_next_hop_mtu_bytes", value: pathMTU}}
+	fits := []metricWant{{name: "probe_icmp_packet_too_big", value: 0}}
 	admin := []string{"--cap-add", "NET_ADMIN"}
 
 	// payload_size is the packet size less the 28 bytes of IP and ICMP headers.
 	cases := []probeCase{
 		{
-			prober: "icmp", name: "ipv4 at path mtu", dockerArgs: admin, target: pathMTUTargetV4,
-			module: `{` + v4 + `, payload_size: 1372}`,
-			want:   1,
-		},
-		// The router drops the packet. Its reply makes the exporter's kernel cache a path MTU of 1400 for the target.
-		{
 			prober: "icmp", name: "ipv4 over path mtu", dockerArgs: admin, target: pathMTUTargetV4,
 			module: `{` + v4 + `, payload_size: 1472}`,
-			want:   0, wantLog: "Timeout reading from socket",
+			want:   0, wantLog: "Packet too big for the path", metrics: tooBig,
+		},
+		// The router's reply made the exporter's kernel cache a path MTU of 1400 for the target.
+		// The prober must still send the packet, so that the router reports its MTU again.
+		{
+			prober: "icmp", name: "ipv4 over path mtu again", dockerArgs: admin, target: pathMTUTargetV4,
+			module: `{` + v4 + `, payload_size: 1472}`,
+			want:   0, wantLog: "Packet too big for the path", metrics: tooBig,
+		},
+		{
+			prober: "icmp", name: "ipv4 one byte over path mtu", dockerArgs: admin, target: pathMTUTargetV4,
+			module: `{` + v4 + `, payload_size: 1373}`,
+			want:   0, wantLog: "Packet too big for the path", metrics: tooBig,
+		},
+		{
+			prober: "icmp", name: "ipv4 at path mtu", dockerArgs: admin, target: pathMTUTargetV4,
+			module: `{` + v4 + `, payload_size: 1372}`,
+			want:   1, metrics: fits,
 		},
 		// Without don't fragment the packet is fragmented and gets through.
 		{
@@ -156,7 +170,7 @@ func TestICMPPathMTU(t *testing.T) {
 		{
 			prober: "icmp", name: "ipv4 after path mtu raised", dockerArgs: admin, target: pathMTUTargetV4,
 			module: `{` + v4 + `, payload_size: 1472}`,
-			want:   1,
+			want:   1, metrics: fits,
 		},
 	}
 
