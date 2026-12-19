@@ -189,7 +189,6 @@ func TestICMPPathMTU(t *testing.T) {
 
 	routerV4, routerV6 := startPathMTURouter(t)
 	bases := startCaseExporters(t, cases)
-	// The exporter runs as nobody, so the routes are added as root. NET_ADMIN is in the container's bounding set.
 	exporter := project + "-" + strings.ToLower(t.Name()) + "-default"
 	docker(t, "exec", "-u", "0", exporter, "ip", "route", "add", pathMTUTargetV4+"/32", "via", routerV4)
 	docker(t, "exec", "-u", "0", exporter, "ip", "-6", "route", "add", pathMTUTargetV6+"/128", "via", routerV6)
