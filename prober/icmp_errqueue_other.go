@@ -22,10 +22,10 @@ import (
 
 // Only Linux queues ICMP errors for a socket.
 
-func enableErrorQueue(net.PacketConn) error {
+func enableErrorQueue(net.PacketConn, bool) error {
 	return errors.ErrUnsupported
 }
 
-func readFragNeeded(net.PacketConn, net.IP, int) (mtu int, router string, ok bool) {
+func readTooBig(net.PacketConn, net.IP, int) (mtu int, router string, ok bool) {
 	return 0, "", false
 }

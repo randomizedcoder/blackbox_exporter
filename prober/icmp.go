@@ -66,6 +66,9 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 		hopLimitFlagSet = true
 		// tooBigGauge is nil unless the probe sets don't fragment.
 		tooBigGauge prometheus.Gauge
+		// sock is the socket of icmpConn, and headerLen the length of the IP header of its packets.
+		sock      net.PacketConn
+		headerLen int
 
 		durationGaugeVec = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "probe_icmp_duration_seconds",
@@ -133,6 +136,7 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 			}
 		}
 		defer icmpConn.Close()
+		sock, headerLen = icmpConn.IPv6PacketConn().PacketConn, ipv6.HeaderLen
 
 		if err := icmpConn.IPv6PacketConn().SetControlMessage(ipv6.FlagHopLimit, true); err != nil {
 			logger.Debug("Failed to set Control Message for retrieving Hop Limit", "err", err)
@@ -164,25 +168,28 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 		}
 		defer icmpConn.Close()
 
-		if module.ICMP.DontFragment {
-			if err := setDontFragment(icmpConn.IPv4PacketConn().PacketConn); err != nil {
-				logger.Error("Error setting don't fragment", "err", err)
-				return
-			}
-			if err := enableErrorQueue(icmpConn.IPv4PacketConn().PacketConn); err != nil {
-				logger.Debug("Cannot get ICMP errors from the socket. A packet too big for the path will time out.", "err", err)
-			}
-			tooBigGauge = prometheus.NewGauge(prometheus.GaugeOpts{
-				Name: "probe_icmp_packet_too_big",
-				Help: "Whether the don't fragment probe was too big for the interface or the path (1) or not (0)",
-			})
-			registry.MustRegister(tooBigGauge)
-		}
+		sock, headerLen = icmpConn.IPv4PacketConn().PacketConn, ipv4.HeaderLen
 
 		if err := icmpConn.IPv4PacketConn().SetControlMessage(ipv4.FlagTTL, true); err != nil {
 			logger.Debug("Failed to set Control Message for retrieving TTL", "err", err)
 			hopLimitFlagSet = false
 		}
+	}
+
+	if module.ICMP.DontFragment {
+		v6 := headerLen == ipv6.HeaderLen
+		if err := setDontFragment(sock, v6); err != nil {
+			logger.Error("Error setting don't fragment", "err", err)
+			return
+		}
+		if err := enableErrorQueue(sock, v6); err != nil {
+			logger.Debug("Cannot get ICMP errors from the socket. A packet too big for the path will time out.", "err", err)
+		}
+		tooBigGauge = prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "probe_icmp_packet_too_big",
+			Help: "Whether the don't fragment probe was too big for the interface or the path (1) or not (0)",
+		})
+		registry.MustRegister(tooBigGauge)
 	}
 
 	var dst net.Addr = dstIPAddr
@@ -298,12 +305,12 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 				return
 			}
 			if tooBigGauge != nil && errors.Is(err, syscall.EMSGSIZE) {
-				mtu, router, ok := readFragNeeded(icmpConn.IPv4PacketConn().PacketConn, dstIPAddr.IP, body.Seq)
+				mtu, router, ok := readTooBig(sock, dstIPAddr.IP, body.Seq)
 				if !ok {
 					continue
 				}
 				tooBigGauge.Set(1)
-				if size := ipv4.HeaderLen + len(wb); validNextHopMTU(mtu, size) {
+				if size := headerLen + len(wb); validNextHopMTU(mtu, size) {
 					nextHopMTUGauge := prometheus.NewGauge(prometheus.GaugeOpts{
 						Name: "probe_icmp_next_hop_mtu_bytes",
 						Help: "Next-hop MTU reported by the router that refused the don't fragment probe",

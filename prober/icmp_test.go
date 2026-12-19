@@ -27,6 +27,7 @@ func TestValidNextHopMTU(t *testing.T) {
 		// Positive.
 		{"mtu below the packet size", 1400, 1500, true},
 		{"minimum ipv4 mtu", 68, 1500, true},
+		{"minimum ipv6 mtu", 1280, 1500, true},
 		// Negative.
 		{"router reported no mtu", 0, 1500, false},
 		{"mtu above the packet size", 9000, 1500, false},

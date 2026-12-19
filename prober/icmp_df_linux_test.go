@@ -15,6 +15,7 @@ package prober
 
 import (
 	"net"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -28,31 +29,43 @@ func TestSetDontFragment(t *testing.T) {
 		// network for icmp.ListenPacket. Empty means a connection that is not a socket.
 		network string
 		closed  bool
-		// expected is the socket's IP_MTU_DISCOVER afterwards, or -1 when setDontFragment must fail.
+		// expected is the socket's IP_MTU_DISCOVER or IPV6_MTU_DISCOVER afterwards, or -1 when setDontFragment must fail.
 		expected int
 	}{
-		{description: "unprivileged socket", network: "udp4", expected: syscall.IP_PMTUDISC_PROBE},
-		{description: "raw socket", network: "ip4:icmp", expected: syscall.IP_PMTUDISC_PROBE},
-		{description: "closed unprivileged socket", network: "udp4", closed: true, expected: -1},
-		{description: "closed raw socket", network: "ip4:icmp", closed: true, expected: -1},
+		{description: "unprivileged ipv4 socket", network: "udp4", expected: syscall.IP_PMTUDISC_PROBE},
+		{description: "raw ipv4 socket", network: "ip4:icmp", expected: syscall.IP_PMTUDISC_PROBE},
+		{description: "unprivileged ipv6 socket", network: "udp6", expected: syscall.IPV6_PMTUDISC_PROBE},
+		{description: "raw ipv6 socket", network: "ip6:ipv6-icmp", expected: syscall.IPV6_PMTUDISC_PROBE},
+		{description: "closed ipv4 socket", network: "udp4", closed: true, expected: -1},
+		{description: "closed ipv6 socket", network: "udp6", closed: true, expected: -1},
 		{description: "not a socket", expected: -1},
 	}
 	for _, tc := range tests {
 		t.Run(tc.description, func(t *testing.T) {
 			var conn net.PacketConn = notASocket{}
+			v6 := strings.HasSuffix(tc.network, "6") || strings.HasPrefix(tc.network, "ip6")
+			level, option := syscall.IPPROTO_IP, syscall.IP_MTU_DISCOVER
 			if tc.network != "" {
-				c, err := icmp.ListenPacket(tc.network, "0.0.0.0")
+				address := "0.0.0.0"
+				if v6 {
+					address, level, option = "::", syscall.IPPROTO_IPV6, syscall.IPV6_MTU_DISCOVER
+				}
+				c, err := icmp.ListenPacket(tc.network, address)
 				if err != nil {
-					t.Skipf("no permission for a %s socket: %v", tc.network, err)
+					t.Skipf("cannot open a %s socket: %v", tc.network, err)
 				}
 				defer c.Close()
-				conn = c.IPv4PacketConn().PacketConn
+				if v6 {
+					conn = c.IPv6PacketConn().PacketConn
+				} else {
+					conn = c.IPv4PacketConn().PacketConn
+				}
 			}
 			if tc.closed {
 				require.NoError(t, conn.Close())
 			}
 
-			err := setDontFragment(conn)
+			err := setDontFragment(conn, v6)
 			if tc.expected < 0 {
 				require.Error(t, err)
 				return
@@ -64,7 +77,7 @@ func TestSetDontFragment(t *testing.T) {
 			var got int
 			var gerr error
 			require.NoError(t, rc.Control(func(fd uintptr) {
-				got, gerr = syscall.GetsockoptInt(int(fd), syscall.IPPROTO_IP, syscall.IP_MTU_DISCOVER)
+				got, gerr = syscall.GetsockoptInt(int(fd), level, option)
 			}))
 			require.NoError(t, gerr)
 			require.Equal(t, tc.expected, got)

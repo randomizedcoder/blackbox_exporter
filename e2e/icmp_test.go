@@ -16,6 +16,7 @@
 package e2e
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"slices"
@@ -121,25 +122,32 @@ func TestICMP(t *testing.T) {
 	})
 }
 
+// From the documentation ranges, so they never clash with the subnets Docker picks.
 const (
-	// From a documentation range, so it never clashes with the subnets Docker picks.
-	pathMTUTarget = "192.0.2.1"
-	pathMTU       = 1400
+	pathMTUTargetV4 = "192.0.2.1"
+	pathMTUTargetV6 = "2001:db8::1"
+	pathMTU         = 1400
 )
 
 // TestICMPPathMTU probes a target behind a router whose route to it has a smaller MTU:
 //
 //	exporter --(1500)--> router --(1400)--> target
 func TestICMPPathMTU(t *testing.T) {
-	// payload_size is the packet size less the 28 bytes of IP and ICMP headers.
-	const atMTU, overMTU = `payload_size: 1372`, `payload_size: 1472`
-	const df = `{preferred_ip_protocol: ip4, dont_fragment: true, `
-
-	// Each case runs on an unprivileged socket and on a raw socket.
-	onEach := func(cases ...probeCase) []probeCase {
+	// Each case runs for IPv4 and IPv6, on an unprivileged socket and on a raw socket.
+	// size is the size of the packet: payload_size is less the IP and ICMP headers.
+	onEach := func(name string, size int, dontFragment bool, c probeCase) []probeCase {
 		var out []probeCase
-		for _, c := range cases {
-			c.prober, c.target = "icmp", pathMTUTarget
+		for _, ip := range []struct {
+			name, target, protocol string
+			headers                int
+		}{
+			{"ipv4", pathMTUTargetV4, "ip4", 28},
+			{"ipv6", pathMTUTargetV6, "ip6", 48},
+		} {
+			c.prober, c.target, c.exporter = "icmp", ip.target, ""
+			c.name = ip.name + " " + name
+			c.module = fmt.Sprintf(`{preferred_ip_protocol: %s, ip_protocol_fallback: false, dont_fragment: %t, payload_size: %d}`,
+				ip.protocol, dontFragment, size-ip.headers)
 			c.dockerArgs = []string{"--cap-add", "NET_ADMIN"}
 			out = append(out, c)
 			c.name, c.exporter = c.name+" raw", "raw"
@@ -148,31 +156,34 @@ func TestICMPPathMTU(t *testing.T) {
 		}
 		return out
 	}
-	cases := onEach(
-		probeCase{
-			name: "at path mtu", module: df + atMTU + `}`, want: 1,
+	cases := slices.Concat(
+		onEach("at path mtu", pathMTU, true, probeCase{
+			want:    1,
 			metrics: []metricWant{{name: "probe_icmp_packet_too_big", value: 0}},
-		},
+		}),
 		// The router's reply makes the exporter's kernel cache a path MTU of 1400.
-		probeCase{
-			name: "over path mtu", module: df + overMTU + `}`, want: 0, wantLog: "Packet too big for the path",
+		onEach("over path mtu", 1500, true, probeCase{
+			want: 0, wantLog: "Packet too big for the path",
 			metrics: []metricWant{
 				{name: "probe_icmp_packet_too_big", value: 1},
 				{name: "probe_icmp_next_hop_mtu_bytes", value: pathMTU},
 			},
-		},
-		probeCase{name: "over path mtu may fragment", module: `{preferred_ip_protocol: ip4, ` + overMTU + `}`, want: 1},
+		}),
+		onEach("one byte over path mtu", pathMTU+1, true, probeCase{
+			want:    0,
+			metrics: []metricWant{{name: "probe_icmp_next_hop_mtu_bytes", value: pathMTU}},
+		}),
+		onEach("over path mtu may fragment", 1500, false, probeCase{want: 1}),
 	)
 	// The path now takes the packet. The prober must ignore the cached 1400.
-	raised := onEach(
-		probeCase{name: "after path mtu raised", module: df + overMTU + `}`, want: 1},
-	)
+	raised := onEach("after path mtu raised", 1500, true, probeCase{want: 1})
 
 	router := startPathMTURouter(t)
 	bases := startCaseExporters(t, slices.Concat(cases, raised))
 	for name := range bases {
 		exporter := project + "-" + strings.ToLower(t.Name()) + "-" + name
-		docker(t, "exec", "-u", "0", exporter, "ip", "route", "add", pathMTUTarget+"/32", "via", router.addr)
+		docker(t, "exec", "-u", "0", exporter, "ip", "route", "add", pathMTUTargetV4+"/32", "via", router.v4)
+		docker(t, "exec", "-u", "0", exporter, "ip", "-6", "route", "add", pathMTUTargetV6+"/128", "via", router.v6)
 	}
 	checkCases(t, bases, cases)
 	router.setMTU(t, 1500)
@@ -180,16 +191,17 @@ func TestICMPPathMTU(t *testing.T) {
 }
 
 type pathMTURouter struct {
-	container, addr string
+	container, v4, v6 string
 }
 
-// setMTU sets the MTU of the router's route to the target.
+// setMTU sets the MTU of the router's routes to the target.
 func (r pathMTURouter) setMTU(t *testing.T, mtu int) {
 	t.Helper()
-	docker(t, "exec", r.container, "ip", "route", "replace", pathMTUTarget+"/32", "dev", "eth0", "mtu", strconv.Itoa(mtu))
+	docker(t, "exec", r.container, "ip", "route", "replace", pathMTUTargetV4+"/32", "dev", "eth0", "mtu", strconv.Itoa(mtu))
+	docker(t, "exec", r.container, "ip", "-6", "route", "replace", pathMTUTargetV6+"/128", "dev", "eth0", "mtu", strconv.Itoa(mtu))
 }
 
-// startPathMTURouter starts the target and the router, with the route's MTU at pathMTU.
+// startPathMTURouter starts the target and the router, with the routes' MTU at pathMTU.
 func startPathMTURouter(t *testing.T) pathMTURouter {
 	t.Helper()
 	target, router := project+"-pathmtu-target", project+"-pathmtu-router"
@@ -207,14 +219,16 @@ func startPathMTURouter(t *testing.T) pathMTURouter {
 			}
 		})
 	}
-	run(target)
-	run(router, "--sysctl", "net.ipv4.ip_forward=1")
-	docker(t, "exec", target, "ip", "addr", "add", pathMTUTarget+"/32", "dev", "eth0")
+	// Without duplicate address detection the new IPv6 address answers at once.
+	run(target, "--sysctl", "net.ipv6.conf.all.accept_dad=0", "--sysctl", "net.ipv6.conf.default.accept_dad=0")
+	run(router, "--sysctl", "net.ipv4.ip_forward=1", "--sysctl", "net.ipv6.conf.all.forwarding=1")
+	docker(t, "exec", target, "ip", "addr", "add", pathMTUTargetV4+"/32", "dev", "eth0")
+	docker(t, "exec", target, "ip", "-6", "addr", "add", pathMTUTargetV6+"/128", "dev", "eth0")
 
-	addr := strings.TrimSpace(docker(t, "inspect", "-f",
-		`{{with index .NetworkSettings.Networks "`+project+`_default"}}{{.IPAddress}}{{end}}`, router))
-	require.NotEmpty(t, addr, "router address")
-	r := pathMTURouter{container: router, addr: addr}
+	addrs := strings.Fields(docker(t, "inspect", "-f",
+		`{{with index .NetworkSettings.Networks "`+project+`_default"}}{{.IPAddress}} {{.GlobalIPv6Address}}{{end}}`, router))
+	require.Len(t, addrs, 2, "router addresses")
+	r := pathMTURouter{container: router, v4: addrs[0], v6: addrs[1]}
 	r.setMTU(t, pathMTU)
 	return r
 }

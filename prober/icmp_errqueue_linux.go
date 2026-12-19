@@ -19,16 +19,19 @@ import (
 	"syscall"
 )
 
-// enableErrorQueue makes the kernel queue the ICMP errors for the socket's packets, for readFragNeeded.
-func enableErrorQueue(c net.PacketConn) error {
+// enableErrorQueue makes the kernel queue the ICMP errors for the socket's packets, for readTooBig.
+func enableErrorQueue(c net.PacketConn, v6 bool) error {
 	return withFD(c, func(fd int) error {
+		if v6 {
+			return syscall.SetsockoptInt(fd, syscall.IPPROTO_IPV6, syscall.IPV6_RECVERR, 1)
+		}
 		return syscall.SetsockoptInt(fd, syscall.IPPROTO_IP, syscall.IP_RECVERR, 1)
 	})
 }
 
-// readFragNeeded empties the socket's error queue after a read failed with EMSGSIZE.
+// readTooBig empties the socket's error queue after a read failed with EMSGSIZE.
 // ok is true when a router refused our echo request to dst: mtu is the next-hop MTU it reported.
-func readFragNeeded(c net.PacketConn, dst net.IP, seq int) (mtu int, router string, ok bool) {
+func readTooBig(c net.PacketConn, dst net.IP, seq int) (mtu int, router string, ok bool) {
 	_ = withFD(c, func(fd int) error {
 		// The data of a queued error is the packet that caused it, from the ICMP header on.
 		buf := make([]byte, 8)
@@ -39,8 +42,15 @@ func readFragNeeded(c net.PacketConn, dst net.IP, seq int) (mtu int, router stri
 				return err
 			}
 			// A raw socket also gets the errors for other sockets' packets.
-			sa, isV4 := from.(*syscall.SockaddrInet4)
-			if !isV4 || !dst.Equal(sa.Addr[:]) || !isEchoRequest(buf[:n], seq) {
+			var to net.IP
+			var echoRequest byte
+			switch sa := from.(type) {
+			case *syscall.SockaddrInet4:
+				to, echoRequest = sa.Addr[:], 8
+			case *syscall.SockaddrInet6:
+				to, echoRequest = sa.Addr[:], 128
+			}
+			if !dst.Equal(to) || !isEchoRequest(buf[:n], echoRequest, seq) {
 				continue
 			}
 			cmsgs, err := syscall.ParseSocketControlMessage(oob[:oobn])
@@ -48,10 +58,7 @@ func readFragNeeded(c net.PacketConn, dst net.IP, seq int) (mtu int, router stri
 				continue
 			}
 			for _, cm := range cmsgs {
-				if cm.Header.Level != syscall.IPPROTO_IP || cm.Header.Type != syscall.IP_RECVERR {
-					continue
-				}
-				if m, r, found := parseFragNeeded(cm.Data); found {
+				if m, r, found := parseTooBig(cm.Header.Level, cm.Header.Type, cm.Data); found {
 					mtu, router, ok = m, r, true
 				}
 			}
@@ -60,33 +67,49 @@ func readFragNeeded(c net.PacketConn, dst net.IP, seq int) (mtu int, router stri
 	return mtu, router, ok
 }
 
-// isEchoRequest reports whether b is the ICMP header of an IPv4 echo request with sequence number seq.
+// isEchoRequest reports whether b is the ICMP header of an echo request (type typ) with sequence number seq.
 // It does not check the ID: the kernel replaces ours on an unprivileged socket.
-func isEchoRequest(b []byte, seq int) bool {
-	return len(b) >= 8 && b[0] == 8 && b[1] == 0 && int(binary.BigEndian.Uint16(b[6:])) == seq
+func isEchoRequest(b []byte, typ byte, seq int) bool {
+	return len(b) >= 8 && b[0] == typ && b[1] == 0 && int(binary.BigEndian.Uint16(b[6:])) == seq
 }
 
-// parseFragNeeded decodes the data of an IP_RECVERR control message:
+// parseTooBig decodes an IP_RECVERR or IPV6_RECVERR control message:
 // a struct sock_extended_err followed by the address of the router that sent the error.
-// ok is true only for a "fragmentation needed" error that came from the network.
-func parseFragNeeded(data []byte) (mtu int, router string, ok bool) {
+// ok is true only for a "fragmentation needed" or "packet too big" error that came from the network.
+func parseTooBig(level, typ int32, data []byte) (mtu int, router string, ok bool) {
 	const (
-		eeLen      = 16        // sizeof(struct sock_extended_err)
-		eeOrigin   = 4         // ee_origin
-		eeInfo     = 8         // ee_info, which holds the MTU
-		sinAddr    = eeLen + 4 // sockaddr_in.sin_addr
-		originICMP = 2         // SO_EE_ORIGIN_ICMP
-		maxInt32   = 1<<31 - 1
+		eeLen       = 16        // sizeof(struct sock_extended_err)
+		eeOrigin    = 4         // ee_origin
+		eeInfo      = 8         // ee_info, which holds the MTU
+		sinAddr     = eeLen + 4 // sockaddr_in.sin_addr
+		sin6Addr    = eeLen + 8 // sockaddr_in6.sin6_addr
+		originICMP  = 2         // SO_EE_ORIGIN_ICMP
+		originICMP6 = 3         // SO_EE_ORIGIN_ICMP6
+		maxInt32    = 1<<31 - 1
 	)
-	if len(data) < eeLen || binary.NativeEndian.Uint32(data) != uint32(syscall.EMSGSIZE) || data[eeOrigin] != originICMP {
+	var origin byte
+	switch {
+	case level == syscall.IPPROTO_IP && typ == syscall.IP_RECVERR:
+		origin = originICMP
+	case level == syscall.IPPROTO_IPV6 && typ == syscall.IPV6_RECVERR:
+		origin = originICMP6
+	default:
+		return 0, "", false
+	}
+	if len(data) < eeLen || binary.NativeEndian.Uint32(data) != uint32(syscall.EMSGSIZE) || data[eeOrigin] != origin {
 		return 0, "", false
 	}
 	// A value that does not fit an int on a 32-bit platform is not a valid MTU either.
 	if info := binary.NativeEndian.Uint32(data[eeInfo:]); info <= maxInt32 {
 		mtu = int(info)
 	}
-	if len(data) >= sinAddr+net.IPv4len && binary.NativeEndian.Uint16(data[eeLen:]) == syscall.AF_INET {
-		router = net.IP(data[sinAddr : sinAddr+net.IPv4len]).String()
+	if len(data) >= eeLen+2 {
+		switch family := binary.NativeEndian.Uint16(data[eeLen:]); {
+		case family == syscall.AF_INET && len(data) >= sinAddr+net.IPv4len:
+			router = net.IP(data[sinAddr : sinAddr+net.IPv4len]).String()
+		case family == syscall.AF_INET6 && len(data) >= sin6Addr+net.IPv6len:
+			router = net.IP(data[sin6Addr : sin6Addr+net.IPv6len]).String()
+		}
 	}
 	return mtu, router, true
 }
