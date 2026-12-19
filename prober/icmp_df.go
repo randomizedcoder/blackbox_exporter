@@ -23,6 +23,13 @@ import (
 
 // setDontFragment makes the socket set the don't fragment bit on the IPv4 packets it sends.
 func setDontFragment(c net.PacketConn) error {
+	return withFD(c, func(fd int) error {
+		return syscall.SetsockoptInt(fd, syscall.IPPROTO_IP, dontFragmentOption, dontFragmentValue)
+	})
+}
+
+// withFD runs f on the file descriptor of c.
+func withFD(c net.PacketConn, f func(fd int) error) error {
 	sc, ok := c.(syscall.Conn)
 	if !ok {
 		return errors.ErrUnsupported
@@ -31,11 +38,9 @@ func setDontFragment(c net.PacketConn) error {
 	if err != nil {
 		return err
 	}
-	var serr error
-	if err := rc.Control(func(fd uintptr) {
-		serr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IP, dontFragmentOption, dontFragmentValue)
-	}); err != nil {
+	var ferr error
+	if err := rc.Control(func(fd uintptr) { ferr = f(int(fd)) }); err != nil {
 		return err
 	}
-	return serr
+	return ferr
 }
