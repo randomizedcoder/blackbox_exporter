@@ -388,3 +388,28 @@ modules:
 		t.Errorf("Expected username 'myuser', got '%s'", module.Websocket.HTTPClientConfig.BasicAuth.Username)
 	}
 }
+
+func TestDontFragmentSupported(t *testing.T) {
+	// The match is on the exact name, so there is no boundary to test.
+	tests := []struct {
+		description string
+		goos        string
+		expected    bool
+	}{
+		// Positive: the systems with a socket option for don't fragment.
+		{description: "linux is supported", goos: "linux", expected: true},
+		{description: "macOS is supported", goos: "darwin", expected: true},
+		{description: "FreeBSD is supported", goos: "freebsd", expected: true},
+		// Negative.
+		{description: "OpenBSD has no IPv4 option", goos: "openbsd", expected: false},
+		// Corner.
+		{description: "empty name", goos: "", expected: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.description, func(t *testing.T) {
+			if got := dontFragmentSupported(tc.goos); got != tc.expected {
+				t.Errorf("dontFragmentSupported(%q) = %v, expected %v", tc.goos, got, tc.expected)
+			}
+		})
+	}
+}
