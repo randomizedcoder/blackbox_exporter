@@ -15,7 +15,17 @@
 
 package e2e
 
-import "testing"
+import (
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
 
 func TestICMP(t *testing.T) {
 	runCases(t, []probeCase{
@@ -100,4 +110,129 @@ func TestICMP(t *testing.T) {
 			wantLog: "message too long",
 		},
 	})
+}
+
+// Addresses from the documentation ranges, so they never clash with the subnets Docker picks.
+const (
+	pathMTUTargetV4 = "192.0.2.1"
+	pathMTUTargetV6 = "2001:db8::1"
+	// pathMTU is the MTU of the router's route to the target. The network itself has 1500.
+	pathMTU = 1400
+)
+
+// TestICMPPathMTU probes a target behind a router whose route to the target has a smaller MTU than the network:
+//
+//	exporter --(1500)--> router --(1400)--> target
+//
+// All three are on the default network. The exporter reaches the target's extra addresses through the router,
+// so a packet over 1400 bytes with don't fragment set makes the router answer with fragmentation needed (IPv4)
+// or packet too big (IPv6).
+func TestICMPPathMTU(t *testing.T) {
+	const (
+		v4 = `preferred_ip_protocol: ip4, dont_fragment: true`
+		v6 = `preferred_ip_protocol: ip6, ip_protocol_fallback: false, dont_fragment: true`
+	)
+	tooBig := []metricWant{{name: "probe_icmp_packet_too_big", value: 1}, {name: "probe_icmp_path_mtu_bytes", value: pathMTU}}
+	fits := []metricWant{{name: "probe_icmp_packet_too_big", value: 0}}
+	admin := []string{"--cap-add", "NET_ADMIN"}
+
+	// payload_size is the packet size less the IP and ICMP headers: 28 bytes for IPv4 and 48 for IPv6.
+	cases := []probeCase{
+		{
+			prober: "icmp", name: "ipv4 over path mtu", dockerArgs: admin, target: pathMTUTargetV4,
+			module: `{` + v4 + `, payload_size: 1472}`,
+			want:   0, wantLog: "Packet too big for the path", metrics: tooBig,
+		},
+		// The kernel remembers the path MTU after the first probe. The prober must still send the packet and report the MTU.
+		{
+			prober: "icmp", name: "ipv4 over path mtu again", dockerArgs: admin, target: pathMTUTargetV4,
+			module: `{` + v4 + `, payload_size: 1472}`,
+			want:   0, wantLog: "Packet too big for the path", metrics: tooBig,
+		},
+		{
+			prober: "icmp", name: "ipv4 one byte over path mtu", dockerArgs: admin, target: pathMTUTargetV4,
+			module: `{` + v4 + `, payload_size: 1373}`,
+			want:   0, wantLog: "Packet too big for the path", metrics: tooBig,
+		},
+		{
+			prober: "icmp", name: "ipv4 at path mtu", dockerArgs: admin, target: pathMTUTargetV4,
+			module: `{` + v4 + `, payload_size: 1372}`,
+			want:   1, metrics: fits,
+		},
+		// Without don't fragment the packet is fragmented and gets through.
+		{
+			prober: "icmp", name: "ipv4 over path mtu may fragment", dockerArgs: admin, target: pathMTUTargetV4,
+			module: `{preferred_ip_protocol: ip4, payload_size: 1472}`,
+			want:   1,
+		},
+		{
+			prober: "icmp", name: "ipv6 over path mtu", dockerArgs: admin, target: pathMTUTargetV6,
+			module: `{` + v6 + `, payload_size: 1452}`,
+			want:   0, wantLog: "Packet too big for the path", metrics: tooBig,
+		},
+		{
+			prober: "icmp", name: "ipv6 over path mtu again", dockerArgs: admin, target: pathMTUTargetV6,
+			module: `{` + v6 + `, payload_size: 1452}`,
+			want:   0, wantLog: "Packet too big for the path", metrics: tooBig,
+		},
+		{
+			prober: "icmp", name: "ipv6 one byte over path mtu", dockerArgs: admin, target: pathMTUTargetV6,
+			module: `{` + v6 + `, payload_size: 1353}`,
+			want:   0, wantLog: "Packet too big for the path", metrics: tooBig,
+		},
+		{
+			prober: "icmp", name: "ipv6 at path mtu", dockerArgs: admin, target: pathMTUTargetV6,
+			module: `{` + v6 + `, payload_size: 1352}`,
+			want:   1, metrics: fits,
+		},
+	}
+
+	routerV4, routerV6 := startPathMTURouter(t)
+	bases := startCaseExporters(t, cases)
+	// The exporter runs as nobody, so the routes are added as root. NET_ADMIN is in the container's bounding set.
+	exporter := project + "-" + strings.ToLower(t.Name()) + "-default"
+	docker(t, "exec", "-u", "0", exporter, "ip", "route", "add", pathMTUTargetV4+"/32", "via", routerV4)
+	docker(t, "exec", "-u", "0", exporter, "ip", "-6", "route", "add", pathMTUTargetV6+"/128", "via", routerV6)
+	checkCases(t, bases, cases)
+}
+
+// startPathMTURouter starts the target and the router of TestICMPPathMTU and returns the router's addresses.
+func startPathMTURouter(t *testing.T) (v4, v6 string) {
+	t.Helper()
+	target, router := project+"-pathmtu-target", project+"-pathmtu-router"
+	// The exporter image has busybox, which has sleep and ip.
+	run := func(name string, args ...string) {
+		t.Helper()
+		require.False(t, closing.Load(), "e2e is shutting down")
+		docker(t, append(append([]string{
+			"run", "-d", "--name", name, "--user", "0", "--cap-add", "NET_ADMIN", "--entrypoint", "sleep",
+			"--label", projectLabel(), "--network", project + "_default",
+		}, args...), image, "infinity")...)
+		t.Cleanup(func() {
+			if os.Getenv("E2E_KEEP") == "" {
+				exec.Command("docker", "rm", "-f", name).Run()
+			}
+		})
+	}
+	run(target)
+	run(router, "--sysctl", "net.ipv4.ip_forward=1", "--sysctl", "net.ipv6.conf.all.forwarding=1")
+
+	docker(t, "exec", target, "ip", "addr", "add", pathMTUTargetV4+"/32", "dev", "eth0")
+	docker(t, "exec", target, "ip", "-6", "addr", "add", pathMTUTargetV6+"/128", "dev", "eth0")
+	// A new IPv6 address answers nothing until duplicate address detection ends.
+	require.EventuallyWithT(t, func(ct *assert.CollectT) {
+		out, err := exec.Command("docker", "exec", target, "ip", "-6", "addr", "show", "dev", "eth0").CombinedOutput()
+		require.NoError(ct, err, string(out))
+		require.Contains(ct, string(out), pathMTUTargetV6)
+		require.NotContains(ct, string(out), "tentative")
+	}, 30*time.Second, 200*time.Millisecond, "%s stays tentative", pathMTUTargetV6)
+
+	mtu := strconv.Itoa(pathMTU)
+	docker(t, "exec", router, "ip", "route", "add", pathMTUTargetV4+"/32", "dev", "eth0", "mtu", mtu)
+	docker(t, "exec", router, "ip", "-6", "route", "add", pathMTUTargetV6+"/128", "dev", "eth0", "mtu", mtu)
+
+	addrs := strings.Fields(docker(t, "inspect", "-f",
+		`{{with index .NetworkSettings.Networks "`+project+`_default"}}{{.IPAddress}} {{.GlobalIPv6Address}}{{end}}`, router))
+	require.Len(t, addrs, 2, "router addresses")
+	return addrs[0], addrs[1]
 }
