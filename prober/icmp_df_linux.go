@@ -19,4 +19,7 @@ import "syscall"
 const (
 	dontFragmentOption = syscall.IP_MTU_DISCOVER
 	dontFragmentValue  = syscall.IP_PMTUDISC_PROBE
+
+	dontFragmentOptionV6 = syscall.IPV6_MTU_DISCOVER
+	dontFragmentValueV6  = syscall.IPV6_PMTUDISC_PROBE
 )

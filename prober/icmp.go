@@ -61,6 +61,7 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 		requestType     icmp.Type
 		replyType       icmp.Type
 		icmpConn        *icmp.PacketConn
+		sock            net.PacketConn // The socket of icmpConn.
 		hopLimitFlagSet = true
 
 		durationGaugeVec = prometheus.NewGaugeVec(prometheus.GaugeOpts{
@@ -103,7 +104,8 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 	// Unprivileged sockets are supported on Darwin and Linux only.
 	tryUnprivileged := runtime.GOOS == "darwin" || runtime.GOOS == "linux"
 
-	if dstIPAddr.IP.To4() == nil {
+	v6 := dstIPAddr.IP.To4() == nil
+	if v6 {
 		requestType = ipv6.ICMPTypeEchoRequest
 		replyType = ipv6.ICMPTypeEchoReply
 
@@ -129,6 +131,7 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 			}
 		}
 		defer icmpConn.Close()
+		sock = icmpConn.IPv6PacketConn().PacketConn
 
 		if err := icmpConn.IPv6PacketConn().SetControlMessage(ipv6.FlagHopLimit, true); err != nil {
 			logger.Debug("Failed to set Control Message for retrieving Hop Limit", "err", err)
@@ -159,17 +162,18 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 			}
 		}
 		defer icmpConn.Close()
-
-		if module.ICMP.DontFragment {
-			if err := setDontFragment(icmpConn.IPv4PacketConn().PacketConn); err != nil {
-				logger.Error("Error setting don't fragment", "err", err)
-				return
-			}
-		}
+		sock = icmpConn.IPv4PacketConn().PacketConn
 
 		if err := icmpConn.IPv4PacketConn().SetControlMessage(ipv4.FlagTTL, true); err != nil {
 			logger.Debug("Failed to set Control Message for retrieving TTL", "err", err)
 			hopLimitFlagSet = false
+		}
+	}
+
+	if module.ICMP.DontFragment {
+		if err := setDontFragment(sock, v6); err != nil {
+			logger.Error("Error setting don't fragment", "err", err)
+			return
 		}
 	}
 
@@ -258,7 +262,7 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 		var err error
 		var hopLimit float64 = -1
 
-		if dstIPAddr.IP.To4() == nil {
+		if v6 {
 			var cm *ipv6.ControlMessage
 			n, cm, peer, err = icmpConn.IPv6PacketConn().ReadFrom(rb)
 			// HopLimit == 0 is valid for IPv6, although go initialize it as 0.
