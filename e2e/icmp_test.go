@@ -81,7 +81,7 @@ func TestICMP(t *testing.T) {
 			wantLog:    "will attempt privileged",
 			metrics:    []metricWant{{name: "probe_ip_protocol", value: 6}},
 		},
-		// Proves the raw socket path works.
+		// Don't fragment is a socket option, so it needs no raw socket.
 		{
 			prober:  "icmp",
 			name:    "dont fragment",
@@ -92,18 +92,27 @@ func TestICMP(t *testing.T) {
 		},
 		{
 			prober:     "icmp",
-			name:       "raw socket as nobody",
+			name:       "dont fragment as nobody",
 			exporter:   "nobody",
 			dockerArgs: []string{"--user", "nobody"},
 			target:     "testserver",
 			module:     `{preferred_ip_protocol: ip4, dont_fragment: true}`,
-			want:       0,
-			wantLog:    "operation not permitted",
+			want:       1,
 		},
-		// The raw socket path rejects a packet over the MTU. This does not check the DF bit.
+		{
+			prober:     "icmp",
+			name:       "dont fragment privileged",
+			exporter:   "icmp_privileged",
+			dockerArgs: []string{"--sysctl", "net.ipv4.ping_group_range=1 0"},
+			target:     "testserver",
+			module:     `{preferred_ip_protocol: ip4, dont_fragment: true}`,
+			want:       1,
+			wantLog:    "will attempt privileged",
+		},
+		// The kernel rejects a packet over the interface MTU.
 		{
 			prober:  "icmp",
-			name:    "raw socket over mtu",
+			name:    "dont fragment over mtu",
 			target:  "testserver",
 			module:  `{preferred_ip_protocol: ip4, dont_fragment: true, payload_size: 1500}`,
 			want:    0,
@@ -147,17 +156,23 @@ func TestICMPPathMTU(t *testing.T) {
 	}
 	cases := slices.Concat(
 		onEach("at path mtu", pathMTU, true, probeCase{want: 1}),
+		// The router's reply makes the exporter's kernel cache a path MTU of 1400.
 		onEach("over path mtu", 1500, true, probeCase{want: 0, wantLog: "Timeout reading from socket"}),
 		onEach("over path mtu may fragment", 1500, false, probeCase{want: 1}),
 	)
 
+	// The path now takes the packet. The prober must ignore the path MTU of 1400 the kernel cached.
+	raised := onEach("after path mtu raised", 1500, true, probeCase{want: 1})
+
 	router := startPathMTURouter(t)
-	bases := startCaseExporters(t, cases)
+	bases := startCaseExporters(t, slices.Concat(cases, raised))
 	for name := range bases {
 		exporter := project + "-" + strings.ToLower(t.Name()) + "-" + name
 		docker(t, "exec", "-u", "0", exporter, "ip", "route", "add", pathMTUTargetV4+"/32", "via", router.v4)
 	}
 	checkCases(t, bases, cases)
+	router.setMTU(t, 1500)
+	checkCases(t, bases, raised)
 }
 
 type pathMTURouter struct {
