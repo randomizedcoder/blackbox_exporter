@@ -143,7 +143,12 @@ func wantSuccess(t *testing.T, base, module, target string, want float64) {
 // runCases starts the exporters the cases need, with a config of only these cases, and runs each case.
 func runCases(t *testing.T, cases []probeCase) {
 	t.Helper()
-	bases := startCaseExporters(t, cases)
+	checkCases(t, startCaseExporters(t, cases), cases)
+}
+
+// checkCases probes each case on its exporter. bases comes from startCaseExporters.
+func checkCases(t *testing.T, bases map[string]string, cases []probeCase) {
+	t.Helper()
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			r := probeAt(t, bases[exporterName(c)], c.moduleName(), c.target)

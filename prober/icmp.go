@@ -61,7 +61,6 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 		requestType     icmp.Type
 		replyType       icmp.Type
 		icmpConn        *icmp.PacketConn
-		v4RawConn       *ipv4.RawConn
 		hopLimitFlagSet = true
 
 		durationGaugeVec = prometheus.NewGaugeVec(prometheus.GaugeOpts{
@@ -143,50 +142,34 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 			srcIP = net.ParseIP("0.0.0.0")
 		}
 
-		if module.ICMP.DontFragment {
-			// If the user has set the don't fragment option we cannot use unprivileged
-			// sockets as it is not possible to set IP header level options.
-			netConn, err := net.ListenPacket("ip4:icmp", srcIP.String())
+		if tryUnprivileged {
+			icmpConn, err = icmp.ListenPacket("udp4", srcIP.String())
+			if err != nil {
+				logger.Debug("Unable to do unprivileged listen on socket, will attempt privileged", "err", err)
+			} else {
+				privileged = false
+			}
+		}
+
+		if privileged {
+			icmpConn, err = icmp.ListenPacket("ip4:icmp", srcIP.String())
 			if err != nil {
 				logger.Error("Error listening to socket", "err", err)
 				return
 			}
-			defer netConn.Close()
+		}
+		defer icmpConn.Close()
 
-			v4RawConn, err = ipv4.NewRawConn(netConn)
-			if err != nil {
-				logger.Error("Error creating raw connection", "err", err)
+		if module.ICMP.DontFragment {
+			if err := setDontFragment(icmpConn.IPv4PacketConn().PacketConn); err != nil {
+				logger.Error("Error setting don't fragment", "err", err)
 				return
 			}
-			defer v4RawConn.Close()
+		}
 
-			if err := v4RawConn.SetControlMessage(ipv4.FlagTTL, true); err != nil {
-				logger.Debug("Failed to set Control Message for retrieving TTL", "err", err)
-				hopLimitFlagSet = false
-			}
-		} else {
-			if tryUnprivileged {
-				icmpConn, err = icmp.ListenPacket("udp4", srcIP.String())
-				if err != nil {
-					logger.Debug("Unable to do unprivileged listen on socket, will attempt privileged", "err", err)
-				} else {
-					privileged = false
-				}
-			}
-
-			if privileged {
-				icmpConn, err = icmp.ListenPacket("ip4:icmp", srcIP.String())
-				if err != nil {
-					logger.Error("Error listening to socket", "err", err)
-					return
-				}
-			}
-			defer icmpConn.Close()
-
-			if err := icmpConn.IPv4PacketConn().SetControlMessage(ipv4.FlagTTL, true); err != nil {
-				logger.Debug("Failed to set Control Message for retrieving TTL", "err", err)
-				hopLimitFlagSet = false
-			}
+		if err := icmpConn.IPv4PacketConn().SetControlMessage(ipv4.FlagTTL, true); err != nil {
+			logger.Debug("Failed to set Control Message for retrieving TTL", "err", err)
+			hopLimitFlagSet = false
 		}
 	}
 
@@ -225,40 +208,17 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 	logger.Debug("Writing out packet")
 	rttStart := time.Now()
 
-	if icmpConn != nil {
-		ttl := module.ICMP.TTL
-		if ttl > 0 {
-			if c4 := icmpConn.IPv4PacketConn(); c4 != nil {
-				logger.Debug("Setting TTL (IPv4 unprivileged)", "ttl", ttl)
-				c4.SetTTL(ttl)
-			}
-			if c6 := icmpConn.IPv6PacketConn(); c6 != nil {
-				logger.Debug("Setting TTL (IPv6 unprivileged)", "ttl", ttl)
-				c6.SetHopLimit(ttl)
-			}
+	if ttl := module.ICMP.TTL; ttl > 0 {
+		if c4 := icmpConn.IPv4PacketConn(); c4 != nil {
+			logger.Debug("Setting TTL (IPv4 unprivileged)", "ttl", ttl)
+			c4.SetTTL(ttl)
 		}
-		_, err = icmpConn.WriteTo(wb, dst)
-	} else {
-		ttl := config.DefaultICMPTTL
-		if module.ICMP.TTL > 0 {
-			logger.Debug("Overriding TTL (raw IPv4)", "ttl", ttl)
-			ttl = module.ICMP.TTL
+		if c6 := icmpConn.IPv6PacketConn(); c6 != nil {
+			logger.Debug("Setting TTL (IPv6 unprivileged)", "ttl", ttl)
+			c6.SetHopLimit(ttl)
 		}
-		// Only for IPv4 raw. Needed for setting DontFragment flag.
-		header := &ipv4.Header{
-			Version:  ipv4.Version,
-			Len:      ipv4.HeaderLen,
-			Protocol: 1,
-			TotalLen: ipv4.HeaderLen + len(wb),
-			TTL:      ttl,
-			Dst:      dstIPAddr.IP,
-			Src:      srcIP,
-		}
-
-		header.Flags |= ipv4.DontFragment
-
-		err = v4RawConn.WriteTo(header, wb, nil)
 	}
+	_, err = icmpConn.WriteTo(wb, dst)
 	if err != nil {
 		logger.Warn("Error writing to socket", "err", err)
 		return
@@ -287,12 +247,7 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 
 	rb := make([]byte, 65536)
 	deadline, _ := ctx.Deadline()
-	if icmpConn != nil {
-		err = icmpConn.SetReadDeadline(deadline)
-	} else {
-		err = v4RawConn.SetReadDeadline(deadline)
-	}
-	if err != nil {
+	if err := icmpConn.SetReadDeadline(deadline); err != nil {
 		logger.Error("Error setting socket deadline", "err", err)
 		return
 	}
@@ -314,18 +269,7 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 			}
 		} else {
 			var cm *ipv4.ControlMessage
-			if icmpConn != nil {
-				n, cm, peer, err = icmpConn.IPv4PacketConn().ReadFrom(rb)
-			} else {
-				var h *ipv4.Header
-				var p []byte
-				h, p, cm, err = v4RawConn.ReadFrom(rb)
-				if err == nil {
-					copy(rb, p)
-					n = len(p)
-					peer = &net.IPAddr{IP: h.Src}
-				}
-			}
+			n, cm, peer, err = icmpConn.IPv4PacketConn().ReadFrom(rb)
 			if cm != nil && hopLimitFlagSet {
 				// Not really Hop Limit, but it is in practice.
 				hopLimit = float64(cm.TTL)
