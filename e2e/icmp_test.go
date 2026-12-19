@@ -81,7 +81,7 @@ func TestICMP(t *testing.T) {
 			wantLog:    "will attempt privileged",
 			metrics:    []metricWant{{name: "probe_ip_protocol", value: 6}},
 		},
-		// Proves the raw socket path works.
+		// don't fragment needs no raw socket where unprivileged ICMP sockets are allowed.
 		{
 			prober:  "icmp",
 			name:    "dont fragment",
@@ -92,22 +92,64 @@ func TestICMP(t *testing.T) {
 		},
 		{
 			prober:     "icmp",
-			name:       "raw socket as nobody",
+			name:       "dont fragment as nobody",
 			exporter:   "nobody",
 			dockerArgs: []string{"--user", "nobody"},
+			target:     "testserver",
+			module:     `{preferred_ip_protocol: ip4, dont_fragment: true}`,
+			want:       1,
+			metrics:    []metricWant{{name: "probe_ip_protocol", value: 4}},
+		},
+		{
+			prober:     "icmp",
+			name:       "ipv6 dont fragment as nobody",
+			exporter:   "nobody",
+			dockerArgs: []string{"--user", "nobody"},
+			target:     "testserver",
+			module:     `{preferred_ip_protocol: ip6, ip_protocol_fallback: false, dont_fragment: true}`,
+			want:       1,
+			metrics:    []metricWant{{name: "probe_ip_protocol", value: 6}},
+		},
+		// Without unprivileged ICMP sockets, don't fragment falls back to raw sockets.
+		{
+			prober:     "icmp",
+			name:       "dont fragment privileged",
+			exporter:   "icmp_privileged",
+			dockerArgs: []string{"--sysctl", "net.ipv4.ping_group_range=1 0"},
+			target:     "testserver",
+			module:     `{preferred_ip_protocol: ip4, dont_fragment: true}`,
+			want:       1,
+			metrics:    []metricWant{{name: "probe_ip_protocol", value: 4}},
+		},
+		// With neither socket type allowed, the probe fails.
+		{
+			prober:     "icmp",
+			name:       "dont fragment without any socket",
+			exporter:   "nobody_no_ping",
+			dockerArgs: []string{"--user", "nobody", "--sysctl", "net.ipv4.ping_group_range=1 0"},
 			target:     "testserver",
 			module:     `{preferred_ip_protocol: ip4, dont_fragment: true}`,
 			want:       0,
 			wantLog:    "operation not permitted",
 		},
-		// The raw socket path rejects a packet over the MTU. This does not check the DF bit.
+		// A packet over the interface MTU is rejected on send, on both socket types. This does not check the DF bit.
 		{
 			prober:  "icmp",
-			name:    "raw socket over mtu",
+			name:    "over mtu",
 			target:  "testserver",
 			module:  `{preferred_ip_protocol: ip4, dont_fragment: true, payload_size: 1500}`,
 			want:    0,
 			wantLog: "message too long",
+		},
+		{
+			prober:     "icmp",
+			name:       "raw socket over mtu",
+			exporter:   "icmp_privileged",
+			dockerArgs: []string{"--sysctl", "net.ipv4.ping_group_range=1 0"},
+			target:     "testserver",
+			module:     `{preferred_ip_protocol: ip4, dont_fragment: true, payload_size: 1500}`,
+			want:       0,
+			wantLog:    "message too long",
 		},
 	})
 }
@@ -134,64 +176,87 @@ func TestICMPPathMTU(t *testing.T) {
 	)
 	tooBig := []metricWant{{name: "probe_icmp_packet_too_big", value: 1}, {name: "probe_icmp_path_mtu_bytes", value: pathMTU}}
 	fits := []metricWant{{name: "probe_icmp_packet_too_big", value: 0}}
+	// The route changes below need NET_ADMIN. It does not allow raw sockets.
 	admin := []string{"--cap-add", "NET_ADMIN"}
+	// Every case runs on each socket type the prober can use for don't fragment.
+	exporters := []struct {
+		// suffix is added to the case names.
+		exporter, suffix string
+		dockerArgs       []string
+	}{
+		// Root with unprivileged ICMP sockets allowed, which the prober tries first.
+		{exporter: "", suffix: "", dockerArgs: admin},
+		// No raw socket permission, so only unprivileged ICMP sockets work.
+		{exporter: "nobody", suffix: " as nobody", dockerArgs: append([]string{"--user", "nobody"}, admin...)},
+		// No unprivileged ICMP sockets, so only raw sockets work.
+		{exporter: "raw", suffix: " raw socket", dockerArgs: append([]string{"--sysctl", "net.ipv4.ping_group_range=1 0"}, admin...)},
+	}
 
 	// payload_size is the packet size less the IP and ICMP headers: 28 bytes for IPv4 and 48 for IPv6.
-	cases := []probeCase{
-		{
-			prober: "icmp", name: "ipv4 over path mtu", dockerArgs: admin, target: pathMTUTargetV4,
-			module: `{` + v4 + `, payload_size: 1472}`,
-			want:   0, wantLog: "Packet too big for the path", metrics: tooBig,
-		},
-		// The kernel remembers the path MTU after the first probe. The prober must still send the packet and report the MTU.
-		{
-			prober: "icmp", name: "ipv4 over path mtu again", dockerArgs: admin, target: pathMTUTargetV4,
-			module: `{` + v4 + `, payload_size: 1472}`,
-			want:   0, wantLog: "Packet too big for the path", metrics: tooBig,
-		},
-		{
-			prober: "icmp", name: "ipv4 one byte over path mtu", dockerArgs: admin, target: pathMTUTargetV4,
-			module: `{` + v4 + `, payload_size: 1373}`,
-			want:   0, wantLog: "Packet too big for the path", metrics: tooBig,
-		},
-		{
-			prober: "icmp", name: "ipv4 at path mtu", dockerArgs: admin, target: pathMTUTargetV4,
-			module: `{` + v4 + `, payload_size: 1372}`,
-			want:   1, metrics: fits,
-		},
-		// Without don't fragment the packet is fragmented and gets through.
-		{
-			prober: "icmp", name: "ipv4 over path mtu may fragment", dockerArgs: admin, target: pathMTUTargetV4,
-			module: `{preferred_ip_protocol: ip4, payload_size: 1472}`,
-			want:   1,
-		},
-		{
-			prober: "icmp", name: "ipv6 over path mtu", dockerArgs: admin, target: pathMTUTargetV6,
-			module: `{` + v6 + `, payload_size: 1452}`,
-			want:   0, wantLog: "Packet too big for the path", metrics: tooBig,
-		},
-		{
-			prober: "icmp", name: "ipv6 over path mtu again", dockerArgs: admin, target: pathMTUTargetV6,
-			module: `{` + v6 + `, payload_size: 1452}`,
-			want:   0, wantLog: "Packet too big for the path", metrics: tooBig,
-		},
-		{
-			prober: "icmp", name: "ipv6 one byte over path mtu", dockerArgs: admin, target: pathMTUTargetV6,
-			module: `{` + v6 + `, payload_size: 1353}`,
-			want:   0, wantLog: "Packet too big for the path", metrics: tooBig,
-		},
-		{
-			prober: "icmp", name: "ipv6 at path mtu", dockerArgs: admin, target: pathMTUTargetV6,
-			module: `{` + v6 + `, payload_size: 1352}`,
-			want:   1, metrics: fits,
-		},
+	var cases []probeCase
+	for _, e := range exporters {
+		for _, c := range []probeCase{
+			{
+				prober: "icmp", name: "ipv4 over path mtu", target: pathMTUTargetV4,
+				module: `{` + v4 + `, payload_size: 1472}`,
+				want:   0, wantLog: "Packet too big for the path", metrics: tooBig,
+			},
+			// The kernel remembers the path MTU after the first probe. The prober must still send the packet and report the MTU.
+			{
+				prober: "icmp", name: "ipv4 over path mtu again", target: pathMTUTargetV4,
+				module: `{` + v4 + `, payload_size: 1472}`,
+				want:   0, wantLog: "Packet too big for the path", metrics: tooBig,
+			},
+			{
+				prober: "icmp", name: "ipv4 one byte over path mtu", target: pathMTUTargetV4,
+				module: `{` + v4 + `, payload_size: 1373}`,
+				want:   0, wantLog: "Packet too big for the path", metrics: tooBig,
+			},
+			{
+				prober: "icmp", name: "ipv4 at path mtu", target: pathMTUTargetV4,
+				module: `{` + v4 + `, payload_size: 1372}`,
+				want:   1, metrics: fits,
+			},
+			// Without don't fragment the packet is fragmented and gets through.
+			{
+				prober: "icmp", name: "ipv4 over path mtu may fragment", target: pathMTUTargetV4,
+				module: `{preferred_ip_protocol: ip4, payload_size: 1472}`,
+				want:   1,
+			},
+			{
+				prober: "icmp", name: "ipv6 over path mtu", target: pathMTUTargetV6,
+				module: `{` + v6 + `, payload_size: 1452}`,
+				want:   0, wantLog: "Packet too big for the path", metrics: tooBig,
+			},
+			{
+				prober: "icmp", name: "ipv6 over path mtu again", target: pathMTUTargetV6,
+				module: `{` + v6 + `, payload_size: 1452}`,
+				want:   0, wantLog: "Packet too big for the path", metrics: tooBig,
+			},
+			{
+				prober: "icmp", name: "ipv6 one byte over path mtu", target: pathMTUTargetV6,
+				module: `{` + v6 + `, payload_size: 1353}`,
+				want:   0, wantLog: "Packet too big for the path", metrics: tooBig,
+			},
+			{
+				prober: "icmp", name: "ipv6 at path mtu", target: pathMTUTargetV6,
+				module: `{` + v6 + `, payload_size: 1352}`,
+				want:   1, metrics: fits,
+			},
+		} {
+			c.name += e.suffix
+			c.exporter, c.dockerArgs = e.exporter, e.dockerArgs
+			cases = append(cases, c)
+		}
 	}
 
 	routerV4, routerV6 := startPathMTURouter(t)
 	bases := startCaseExporters(t, cases)
-	exporter := project + "-" + strings.ToLower(t.Name()) + "-default"
-	docker(t, "exec", "-u", "0", exporter, "ip", "route", "add", pathMTUTargetV4+"/32", "via", routerV4)
-	docker(t, "exec", "-u", "0", exporter, "ip", "-6", "route", "add", pathMTUTargetV6+"/128", "via", routerV6)
+	for name := range bases {
+		exporter := project + "-" + strings.ToLower(t.Name()) + "-" + name
+		docker(t, "exec", "-u", "0", exporter, "ip", "route", "add", pathMTUTargetV4+"/32", "via", routerV4)
+		docker(t, "exec", "-u", "0", exporter, "ip", "-6", "route", "add", pathMTUTargetV6+"/128", "via", routerV6)
+	}
 	checkCases(t, bases, cases)
 }
 
