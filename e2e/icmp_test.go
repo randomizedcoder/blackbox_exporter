@@ -15,7 +15,18 @@
 
 package e2e
 
-import "testing"
+import (
+	"os"
+	"os/exec"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
 
 func TestICMP(t *testing.T) {
 	runCases(t, []probeCase{
@@ -100,4 +111,114 @@ func TestICMP(t *testing.T) {
 			wantLog: "message too long",
 		},
 	})
+}
+
+// Addresses from the documentation ranges, so they never clash with the subnets Docker picks.
+const (
+	pathMTUTargetV4 = "192.0.2.1"
+	pathMTUTargetV6 = "2001:db8::1"
+	// pathMTU is the MTU of the router's route to the target. The network itself has 1500.
+	pathMTU = 1400
+)
+
+// TestICMPPathMTU probes a target behind a router whose route to the target has a smaller MTU than the network:
+//
+//	exporter --(1500)--> router --(1400)--> target
+//
+// All three are on the default network. The exporter reaches the target's extra addresses through the router,
+// so a packet over 1400 bytes with don't fragment set makes the router answer with fragmentation needed.
+func TestICMPPathMTU(t *testing.T) {
+	const v4 = `preferred_ip_protocol: ip4, dont_fragment: true`
+	admin := []string{"--cap-add", "NET_ADMIN"}
+
+	// payload_size is the packet size less the 28 bytes of IP and ICMP headers.
+	cases := []probeCase{
+		{
+			prober: "icmp", name: "ipv4 at path mtu", dockerArgs: admin, target: pathMTUTargetV4,
+			module: `{` + v4 + `, payload_size: 1372}`,
+			want:   1,
+		},
+		// The router drops the packet. Its reply makes the exporter's kernel cache a path MTU of 1400 for the target.
+		{
+			prober: "icmp", name: "ipv4 over path mtu", dockerArgs: admin, target: pathMTUTargetV4,
+			module: `{` + v4 + `, payload_size: 1472}`,
+			want:   0, wantLog: "Timeout reading from socket",
+		},
+		// Without don't fragment the packet is fragmented and gets through.
+		{
+			prober: "icmp", name: "ipv4 over path mtu may fragment", dockerArgs: admin, target: pathMTUTargetV4,
+			module: `{preferred_ip_protocol: ip4, payload_size: 1472}`,
+			want:   1,
+		},
+	}
+	// These run after the router's MTU is back at 1500. The kernel still has 1400 cached, which the prober must ignore.
+	raised := []probeCase{
+		{
+			prober: "icmp", name: "ipv4 after path mtu raised", dockerArgs: admin, target: pathMTUTargetV4,
+			module: `{` + v4 + `, payload_size: 1472}`,
+			want:   1,
+		},
+	}
+
+	router := startPathMTURouter(t)
+	bases := startCaseExporters(t, slices.Concat(cases, raised))
+	for name := range bases {
+		exporter := project + "-" + strings.ToLower(t.Name()) + "-" + name
+		docker(t, "exec", "-u", "0", exporter, "ip", "route", "add", pathMTUTargetV4+"/32", "via", router.v4)
+		docker(t, "exec", "-u", "0", exporter, "ip", "-6", "route", "add", pathMTUTargetV6+"/128", "via", router.v6)
+	}
+	checkCases(t, bases, cases)
+	router.setMTU(t, 1500)
+	checkCases(t, bases, raised)
+}
+
+type pathMTURouter struct {
+	container string
+	v4, v6    string
+}
+
+// setMTU sets the MTU of the router's routes to the target.
+func (r pathMTURouter) setMTU(t *testing.T, mtu int) {
+	t.Helper()
+	docker(t, "exec", r.container, "ip", "route", "replace", pathMTUTargetV4+"/32", "dev", "eth0", "mtu", strconv.Itoa(mtu))
+	docker(t, "exec", r.container, "ip", "-6", "route", "replace", pathMTUTargetV6+"/128", "dev", "eth0", "mtu", strconv.Itoa(mtu))
+}
+
+// startPathMTURouter starts the target and the router of TestICMPPathMTU, with the path MTU at pathMTU.
+func startPathMTURouter(t *testing.T) pathMTURouter {
+	t.Helper()
+	target, router := project+"-pathmtu-target", project+"-pathmtu-router"
+	// The exporter image has busybox, which has sleep and ip.
+	run := func(name string, args ...string) {
+		t.Helper()
+		require.False(t, closing.Load(), "e2e is shutting down")
+		docker(t, append(append([]string{
+			"run", "-d", "--name", name, "--user", "0", "--cap-add", "NET_ADMIN", "--entrypoint", "sleep",
+			"--label", projectLabel(), "--network", project + "_default",
+		}, args...), image, "infinity")...)
+		t.Cleanup(func() {
+			if os.Getenv("E2E_KEEP") == "" {
+				exec.Command("docker", "rm", "-f", name).Run()
+			}
+		})
+	}
+	run(target)
+	run(router, "--sysctl", "net.ipv4.ip_forward=1", "--sysctl", "net.ipv6.conf.all.forwarding=1")
+
+	docker(t, "exec", target, "ip", "addr", "add", pathMTUTargetV4+"/32", "dev", "eth0")
+	docker(t, "exec", target, "ip", "-6", "addr", "add", pathMTUTargetV6+"/128", "dev", "eth0")
+	// A new IPv6 address answers nothing until duplicate address detection ends.
+	require.EventuallyWithT(t, func(ct *assert.CollectT) {
+		out, err := exec.Command("docker", "exec", target, "ip", "-6", "addr", "show", "dev", "eth0").CombinedOutput()
+		require.NoError(ct, err, string(out))
+		require.Contains(ct, string(out), pathMTUTargetV6)
+		require.NotContains(ct, string(out), "tentative")
+	}, 30*time.Second, 200*time.Millisecond, "%s stays tentative", pathMTUTargetV6)
+
+	addrs := strings.Fields(docker(t, "inspect", "-f",
+		`{{with index .NetworkSettings.Networks "`+project+`_default"}}{{.IPAddress}} {{.GlobalIPv6Address}}{{end}}`, router))
+	require.Len(t, addrs, 2, "router addresses")
+	r := pathMTURouter{container: router, v4: addrs[0], v6: addrs[1]}
+	r.setMTU(t, pathMTU)
+	return r
 }

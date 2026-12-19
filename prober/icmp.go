@@ -21,6 +21,7 @@ import (
 	"net"
 	"runtime"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -146,7 +147,14 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 		if module.ICMP.DontFragment {
 			// If the user has set the don't fragment option we cannot use unprivileged
 			// sockets as it is not possible to set IP header level options.
-			netConn, err := net.ListenPacket("ip4:icmp", srcIP.String())
+			lc := net.ListenConfig{Control: func(_, _ string, c syscall.RawConn) error {
+				var serr error
+				if err := c.Control(func(fd uintptr) { serr = ignoreCachedPathMTU(fd) }); err != nil {
+					return err
+				}
+				return serr
+			}}
+			netConn, err := lc.ListenPacket(ctx, "ip4:icmp", srcIP.String())
 			if err != nil {
 				logger.Error("Error listening to socket", "err", err)
 				return
