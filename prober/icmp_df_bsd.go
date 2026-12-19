@@ -20,4 +20,7 @@ import "golang.org/x/sys/unix"
 const (
 	dontFragmentOption = unix.IP_DONTFRAG
 	dontFragmentValue  = 1
+
+	dontFragmentOptionV6 = unix.IPV6_DONTFRAG
+	dontFragmentValueV6  = 1
 )
