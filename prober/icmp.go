@@ -303,7 +303,12 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 			}
 			// With the error queue enabled, a queued ICMP error fails the read.
 			if module.ICMP.DontFragment && errors.Is(err, syscall.EMSGSIZE) {
-				mtu, router, ok := readTooBig(sock, dstIPAddr.IP, body.Seq)
+				// body.ID is 0 when the kernel chose the ID.
+				id := body.ID
+				if idUnknown {
+					id = unknownID
+				}
+				mtu, router, ok := readTooBig(sock, dstIPAddr.IP, id, body.Seq)
 				if !ok {
 					continue
 				}
@@ -347,6 +352,9 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 		}
 	}
 }
+
+// unknownID is the ID of an echo request whose ID the kernel chose.
+const unknownID = -1
 
 // validNextHopMTU reports whether a router could have refused a packet of size bytes for the MTU it reported.
 // The value comes from the network, so anything else is not exported.

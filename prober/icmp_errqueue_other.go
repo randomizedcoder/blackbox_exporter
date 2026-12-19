@@ -26,6 +26,6 @@ func enableErrorQueue(net.PacketConn, bool) error {
 	return errors.ErrUnsupported
 }
 
-func readTooBig(net.PacketConn, net.IP, int) (mtu int, router string, ok bool) {
+func readTooBig(net.PacketConn, net.IP, int, int) (mtu int, router string, ok bool) {
 	return 0, "", false
 }

@@ -14,11 +14,14 @@ package prober
 
 import (
 	"encoding/binary"
+	"errors"
 	"net"
 	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/net/icmp"
+	"golang.org/x/net/ipv4"
 )
 
 // extendedErr builds the data of an IP_RECVERR or IPV6_RECVERR control message.
@@ -91,24 +94,85 @@ func TestIsEchoRequest(t *testing.T) {
 		description string
 		header      []byte
 		typ         byte
-		seq         int
+		id, seq     int
 		expected    bool
 	}{
 		// Positive.
-		{"our ipv4 echo request", header(v4, 0, 7), v4, 7, true},
-		{"our ipv6 echo request", header(v6, 0, 7), v6, 7, true},
+		{"our ipv4 echo request", header(v4, 0, 7), v4, 0x1234, 7, true},
+		{"our ipv6 echo request", header(v6, 0, 7), v6, 0x1234, 7, true},
 		// Negative.
-		{"another sequence number", header(v4, 0, 8), v4, 7, false},
-		{"ipv4 echo reply", header(0, 0, 7), v4, 7, false},
-		{"non-zero code", header(v4, 1, 7), v4, 7, false},
+		{"another sequence number", header(v4, 0, 8), v4, 0x1234, 7, false},
+		{"another id", header(v4, 0, 7), v4, 0x1235, 7, false},
+		{"ipv4 echo reply", header(0, 0, 7), v4, 0x1234, 7, false},
+		{"non-zero code", header(v4, 1, 7), v4, 0x1234, 7, false},
 		// Boundary.
-		{"one byte short", header(v4, 0, 7)[:7], v4, 7, false},
+		{"one byte short", header(v4, 0, 7)[:7], v4, 0x1234, 7, false},
 		// Corner: the kernel rewrites the ID on an unprivileged socket, so it is not compared.
-		{"another id", []byte{v4, 0, 0, 0, 0xff, 0xff, 0, 7}, v4, 7, true},
+		{"unknown id", header(v4, 0, 7), v4, unknownID, 7, true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.description, func(t *testing.T) {
-			require.Equal(t, tc.expected, isEchoRequest(tc.header, tc.typ, tc.seq))
+			require.Equal(t, tc.expected, isEchoRequest(tc.header, tc.typ, tc.id, tc.seq))
+		})
+	}
+}
+
+// FuzzParseTooBig checks that no control message makes parseTooBig panic or return an MTU it should not.
+func FuzzParseTooBig(f *testing.F) {
+	f.Add(int32(syscall.IPPROTO_IP), int32(syscall.IP_RECVERR), extendedErr(syscall.EMSGSIZE, 2, 1400, syscall.AF_INET, 0, 0, 192, 0, 2, 254))
+	f.Add(int32(syscall.IPPROTO_IPV6), int32(syscall.IPV6_RECVERR), extendedErr(syscall.EMSGSIZE, 3, 1400, syscall.AF_INET6))
+	f.Fuzz(func(t *testing.T, level, typ int32, data []byte) {
+		mtu, router, ok := parseTooBig(level, typ, data)
+		if mtu < 0 || (!ok && (mtu != 0 || router != "")) {
+			t.Errorf("parseTooBig(%d, %d, %x) = %d, %q, %v", level, typ, data, mtu, router, ok)
+		}
+	})
+}
+
+// A router's reply needs a network, which the e2e tests have. These rows cover the errors that are not one.
+func TestReadTooBig(t *testing.T) {
+	// From a documentation range: nothing answers.
+	dst := net.ParseIP("192.0.2.1")
+	tests := []struct {
+		description string
+		// socket is false for a connection that is not a socket.
+		socket bool
+		// payload of an echo request to send first. Over the interface MTU, it queues a local error.
+		payload  int
+		expected bool
+	}{
+		// Negative.
+		{description: "empty error queue", socket: true, expected: false},
+		{description: "local error only", socket: true, payload: 65000, expected: false},
+		// Corner.
+		{description: "not a socket", expected: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.description, func(t *testing.T) {
+			var conn net.PacketConn = notASocket{}
+			if tc.socket {
+				c, err := icmp.ListenPacket("udp4", "0.0.0.0")
+				if err != nil {
+					t.Skipf("cannot open an unprivileged socket: %v", err)
+				}
+				defer c.Close()
+				conn = c.IPv4PacketConn().PacketConn
+				require.NoError(t, setDontFragment(conn, false))
+				require.NoError(t, enableErrorQueue(conn, false))
+				if tc.payload > 0 {
+					m := icmp.Message{Type: ipv4.ICMPTypeEcho, Body: &icmp.Echo{Seq: 7, Data: make([]byte, tc.payload)}}
+					b, err := m.Marshal(nil)
+					require.NoError(t, err)
+					_, err = c.WriteTo(b, &net.UDPAddr{IP: dst})
+					require.Error(t, err)
+				}
+			} else {
+				require.ErrorIs(t, enableErrorQueue(conn, false), errors.ErrUnsupported)
+			}
+			mtu, router, ok := readTooBig(conn, dst, unknownID, 7)
+			require.Equal(t, tc.expected, ok)
+			require.Zero(t, mtu)
+			require.Empty(t, router)
 		})
 	}
 }

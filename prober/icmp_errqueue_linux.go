@@ -17,6 +17,8 @@ import (
 	"encoding/binary"
 	"net"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 // enableErrorQueue makes the kernel queue the ICMP errors for the socket's packets, for readTooBig.
@@ -31,7 +33,9 @@ func enableErrorQueue(c net.PacketConn, v6 bool) error {
 
 // readTooBig empties the socket's error queue after a read failed with EMSGSIZE.
 // ok is true when a router refused our echo request to dst: mtu is the next-hop MTU it reported.
-func readTooBig(c net.PacketConn, dst net.IP, seq int) (mtu int, router string, ok bool) {
+// id is the ID of the echo request, or unknownID.
+func readTooBig(c net.PacketConn, dst net.IP, id, seq int) (mtu int, router string, ok bool) {
+	// The loop ends with an error, EAGAIN once the queue is empty. Either way there is no more to read.
 	_ = withFD(c, func(fd int) error {
 		// The data of a queued error is the packet that caused it, from the ICMP header on.
 		buf := make([]byte, 8)
@@ -50,7 +54,7 @@ func readTooBig(c net.PacketConn, dst net.IP, seq int) (mtu int, router string, 
 			case *syscall.SockaddrInet6:
 				to, echoRequest = sa.Addr[:], 128
 			}
-			if !dst.Equal(to) || !isEchoRequest(buf[:n], echoRequest, seq) {
+			if !dst.Equal(to) || !isEchoRequest(buf[:n], echoRequest, id, seq) {
 				continue
 			}
 			cmsgs, err := syscall.ParseSocketControlMessage(oob[:oobn])
@@ -67,10 +71,16 @@ func readTooBig(c net.PacketConn, dst net.IP, seq int) (mtu int, router string, 
 	return mtu, router, ok
 }
 
-// isEchoRequest reports whether b is the ICMP header of an echo request (type typ) with sequence number seq.
-// It does not check the ID: the kernel replaces ours on an unprivileged socket.
-func isEchoRequest(b []byte, typ byte, seq int) bool {
-	return len(b) >= 8 && b[0] == typ && b[1] == 0 && int(binary.BigEndian.Uint16(b[6:])) == seq
+// isEchoRequest reports whether b is the ICMP header of an echo request (type typ) with this ID and sequence number.
+// It does not check an ID of unknownID: the kernel replaces ours on an unprivileged socket.
+func isEchoRequest(b []byte, typ byte, id, seq int) bool {
+	if len(b) < 8 || b[0] != typ || b[1] != 0 {
+		return false
+	}
+	if id != unknownID && int(binary.BigEndian.Uint16(b[4:])) != id {
+		return false
+	}
+	return int(binary.BigEndian.Uint16(b[6:])) == seq
 }
 
 // parseTooBig decodes an IP_RECVERR or IPV6_RECVERR control message:
@@ -79,21 +89,19 @@ func isEchoRequest(b []byte, typ byte, seq int) bool {
 // The layout of the struct is that of unix.SockExtendedErr in golang.org/x/sys.
 func parseTooBig(level, typ int32, data []byte) (mtu int, router string, ok bool) {
 	const (
-		eeLen       = 16        // sizeof(struct sock_extended_err)
-		eeOrigin    = 4         // ee_origin
-		eeInfo      = 8         // ee_info, which holds the MTU
-		sinAddr     = eeLen + 4 // sockaddr_in.sin_addr
-		sin6Addr    = eeLen + 8 // sockaddr_in6.sin6_addr
-		originICMP  = 2         // SO_EE_ORIGIN_ICMP
-		originICMP6 = 3         // SO_EE_ORIGIN_ICMP6
-		maxInt32    = 1<<31 - 1
+		eeLen    = 16        // sizeof(struct sock_extended_err)
+		eeOrigin = 4         // ee_origin
+		eeInfo   = 8         // ee_info, which holds the MTU
+		sinAddr  = eeLen + 4 // sockaddr_in.sin_addr
+		sin6Addr = eeLen + 8 // sockaddr_in6.sin6_addr
+		maxInt32 = 1<<31 - 1
 	)
 	var origin byte
 	switch {
 	case level == syscall.IPPROTO_IP && typ == syscall.IP_RECVERR:
-		origin = originICMP
+		origin = unix.SO_EE_ORIGIN_ICMP
 	case level == syscall.IPPROTO_IPV6 && typ == syscall.IPV6_RECVERR:
-		origin = originICMP6
+		origin = unix.SO_EE_ORIGIN_ICMP6
 	default:
 		return 0, "", false
 	}
