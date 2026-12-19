@@ -15,7 +15,11 @@
 
 package prober
 
-import "golang.org/x/sys/unix"
+import (
+	"errors"
+
+	"golang.org/x/sys/unix"
+)
 
 // ignoreCachedPathMTU does nothing here: the option is specific to Linux.
 func ignoreCachedPathMTU(uintptr) error {
@@ -25,4 +29,18 @@ func ignoreCachedPathMTU(uintptr) error {
 // setIPv6DontFragment stops the kernel fragmenting the socket's packets.
 func setIPv6DontFragment(fd uintptr) error {
 	return unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_DONTFRAG, 1)
+}
+
+// Don't fragment on an unprivileged ICMP socket is specific to Linux. Other systems use the raw socket.
+
+func setUnprivilegedIPv4DontFragment(uintptr) error {
+	return errors.ErrUnsupported
+}
+
+func setUnprivilegedIPv6DontFragment(uintptr) error {
+	return errors.ErrUnsupported
+}
+
+func readTooBigError(uintptr) (mtu int, router string) {
+	return 0, ""
 }

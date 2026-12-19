@@ -402,8 +402,10 @@ validate_additional_rrs:
 [ source_ip_address: <string> ]
 
 # Don't let the packet be fragmented: sets the DF-bit in the IP-header for
-# ip4, and stops the sender fragmenting for ip6. Only works on *nix systems
-# and requires raw sockets (i.e. root or CAP_NET_RAW on Linux).
+# ip4, and stops the sender fragmenting for ip6. Only works on *nix systems.
+# On Linux it needs no privileges when net.ipv4.ping_group_range includes the
+# exporter's group. Otherwise, and on other systems, it requires raw sockets
+# (i.e. root or CAP_NET_RAW on Linux).
 # A probe that is too big for the path fails without waiting for the timeout,
 # with probe_icmp_packet_too_big set to 1. probe_icmp_next_hop_mtu_bytes is
 # the MTU the router reported, when it reported a valid one.

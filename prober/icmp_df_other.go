@@ -26,3 +26,17 @@ func ignoreCachedPathMTU(uintptr) error {
 func setIPv6DontFragment(uintptr) error {
 	return errors.ErrUnsupported
 }
+
+// Don't fragment on an unprivileged ICMP socket is specific to Linux. Other systems use the raw socket.
+
+func setUnprivilegedIPv4DontFragment(uintptr) error {
+	return errors.ErrUnsupported
+}
+
+func setUnprivilegedIPv6DontFragment(uintptr) error {
+	return errors.ErrUnsupported
+}
+
+func readTooBigError(uintptr) (mtu int, router string) {
+	return 0, ""
+}
