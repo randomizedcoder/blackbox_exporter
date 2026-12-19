@@ -108,7 +108,8 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 	// Unprivileged sockets are supported on Darwin and Linux only.
 	tryUnprivileged := runtime.GOOS == "darwin" || runtime.GOOS == "linux"
 
-	if dstIPAddr.IP.To4() == nil {
+	v6 := dstIPAddr.IP.To4() == nil
+	if v6 {
 		requestType = ipv6.ICMPTypeEchoRequest
 		replyType = ipv6.ICMPTypeEchoReply
 
@@ -174,7 +175,6 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 	}
 
 	if module.ICMP.DontFragment {
-		v6 := dstIPAddr.IP.To4() == nil
 		if err := setDontFragment(sock, v6); err != nil {
 			logger.Error("Error setting don't fragment", "err", err)
 			return
@@ -277,7 +277,7 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 		var err error
 		var hopLimit float64 = -1
 
-		if dstIPAddr.IP.To4() == nil {
+		if v6 {
 			var cm *ipv6.ControlMessage
 			n, cm, peer, err = icmpConn.IPv6PacketConn().ReadFrom(rb)
 			// HopLimit == 0 is valid for IPv6, although go initialize it as 0.

@@ -593,6 +593,7 @@ func (s *DNSRRValidator) UnmarshalYAML(unmarshal func(any) error) error {
 
 // dontFragmentSupported reports whether the ICMP prober can set don't fragment on goos.
 // It needs a socket option for it, which these systems have.
+// Keep the list in sync with the build tags of prober/icmp_df.go and prober/icmp_df_other.go.
 func dontFragmentSupported(goos string) bool {
 	switch goos {
 	case "darwin", "freebsd", "linux":
