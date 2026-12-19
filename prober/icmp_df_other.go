@@ -21,6 +21,6 @@ import (
 )
 
 // setDontFragment fails: this system has no socket option for it.
-func setDontFragment(net.PacketConn) error {
+func setDontFragment(net.PacketConn, bool) error {
 	return errors.ErrUnsupported
 }

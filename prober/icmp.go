@@ -61,6 +61,7 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 		requestType     icmp.Type
 		replyType       icmp.Type
 		icmpConn        *icmp.PacketConn
+		sock            net.PacketConn // The socket of icmpConn.
 		hopLimitFlagSet = true
 
 		durationGaugeVec = prometheus.NewGaugeVec(prometheus.GaugeOpts{
@@ -129,6 +130,7 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 			}
 		}
 		defer icmpConn.Close()
+		sock = icmpConn.IPv6PacketConn().PacketConn
 
 		if err := icmpConn.IPv6PacketConn().SetControlMessage(ipv6.FlagHopLimit, true); err != nil {
 			logger.Debug("Failed to set Control Message for retrieving Hop Limit", "err", err)
@@ -159,17 +161,19 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 			}
 		}
 		defer icmpConn.Close()
-
-		if module.ICMP.DontFragment {
-			if err := setDontFragment(icmpConn.IPv4PacketConn().PacketConn); err != nil {
-				logger.Error("Error setting don't fragment", "err", err)
-				return
-			}
-		}
+		sock = icmpConn.IPv4PacketConn().PacketConn
 
 		if err := icmpConn.IPv4PacketConn().SetControlMessage(ipv4.FlagTTL, true); err != nil {
 			logger.Debug("Failed to set Control Message for retrieving TTL", "err", err)
 			hopLimitFlagSet = false
+		}
+	}
+
+	if module.ICMP.DontFragment {
+		v6 := dstIPAddr.IP.To4() == nil
+		if err := setDontFragment(sock, v6); err != nil {
+			logger.Error("Error setting don't fragment", "err", err)
+			return
 		}
 	}
 

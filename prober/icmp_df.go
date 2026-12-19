@@ -22,8 +22,12 @@ import (
 )
 
 // setDontFragment makes the socket set the don't fragment bit on the IPv4 packets it sends.
-func setDontFragment(c net.PacketConn) error {
+// IPv6 has no such bit: there the socket stops fragmenting the packets itself.
+func setDontFragment(c net.PacketConn, v6 bool) error {
 	return withFD(c, func(fd int) error {
+		if v6 {
+			return syscall.SetsockoptInt(fd, syscall.IPPROTO_IPV6, dontFragmentOptionV6, dontFragmentValueV6)
+		}
 		return syscall.SetsockoptInt(fd, syscall.IPPROTO_IP, dontFragmentOption, dontFragmentValue)
 	})
 }

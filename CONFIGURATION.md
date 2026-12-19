@@ -401,7 +401,9 @@ validate_additional_rrs:
 # The source IP address.
 [ source_ip_address: <string> ]
 
-# Set the DF-bit in the IP-header. Only works with ip4, on Linux, macOS and FreeBSD.
+# Don't let the packet be fragmented: sets the DF-bit in the IP-header for
+# ip4, and stops the sender fragmenting for ip6. Only works on Linux, macOS
+# and FreeBSD.
 [ dont_fragment: <boolean> | default = false ]
 
 # The size of the payload.

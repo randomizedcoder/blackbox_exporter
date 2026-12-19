@@ -16,6 +16,7 @@ package prober
 import (
 	"errors"
 	"net"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -30,8 +31,10 @@ func TestSetDontFragment(t *testing.T) {
 		description string
 		// network for icmp.ListenPacket. Empty means a connection that is not a socket.
 		network string
-		closed  bool
-		// expected is the socket's IP_MTU_DISCOVER afterwards, or failed.
+		// v6 is the family setDontFragment is asked to set. The socket's own family follows from network.
+		v6     bool
+		closed bool
+		// expected is the socket's IP_MTU_DISCOVER afterwards, or IPV6_MTU_DISCOVER for an IPv6 socket, or failed.
 		expected int
 		// expectedErr is the error a failed row must return, if it is a specific one.
 		expectedErr error
@@ -39,26 +42,38 @@ func TestSetDontFragment(t *testing.T) {
 		// Positive.
 		{description: "unprivileged socket", network: "udp4", expected: syscall.IP_PMTUDISC_PROBE},
 		{description: "raw socket", network: "ip4:icmp", expected: syscall.IP_PMTUDISC_PROBE},
+		{description: "unprivileged ipv6 socket", network: "udp6", v6: true, expected: syscall.IPV6_PMTUDISC_PROBE},
+		{description: "raw ipv6 socket", network: "ip6:ipv6-icmp", v6: true, expected: syscall.IPV6_PMTUDISC_PROBE},
 		// Negative.
 		{description: "not a socket", expected: failed, expectedErr: errors.ErrUnsupported},
 		{description: "closed socket", network: "udp4", closed: true, expected: failed},
+		{description: "ipv6 option on an ipv4 socket", network: "udp4", v6: true, expected: failed},
 	}
 	for _, tc := range tests {
 		t.Run(tc.description, func(t *testing.T) {
 			var conn net.PacketConn = notASocket{}
+			level, option := syscall.IPPROTO_IP, syscall.IP_MTU_DISCOVER
 			if tc.network != "" {
-				c, err := icmp.ListenPacket(tc.network, "0.0.0.0")
+				address := "0.0.0.0"
+				if strings.Contains(tc.network, "6") {
+					address = "::"
+				}
+				c, err := icmp.ListenPacket(tc.network, address)
 				if err != nil {
 					t.Skipf("cannot open a %s socket: %v", tc.network, err)
 				}
 				defer c.Close()
-				conn = c.IPv4PacketConn().PacketConn
+				if c6 := c.IPv6PacketConn(); c6 != nil {
+					conn, level, option = c6.PacketConn, syscall.IPPROTO_IPV6, syscall.IPV6_MTU_DISCOVER
+				} else {
+					conn = c.IPv4PacketConn().PacketConn
+				}
 			}
 			if tc.closed {
 				require.NoError(t, conn.Close())
 			}
 
-			err := setDontFragment(conn)
+			err := setDontFragment(conn, tc.v6)
 			if tc.expected == failed {
 				require.Error(t, err)
 				if tc.expectedErr != nil {
@@ -73,7 +88,7 @@ func TestSetDontFragment(t *testing.T) {
 			var got int
 			var gerr error
 			require.NoError(t, rc.Control(func(fd uintptr) {
-				got, gerr = syscall.GetsockoptInt(int(fd), syscall.IPPROTO_IP, syscall.IP_MTU_DISCOVER)
+				got, gerr = syscall.GetsockoptInt(int(fd), level, option)
 			}))
 			require.NoError(t, gerr)
 			require.Equal(t, tc.expected, got)
