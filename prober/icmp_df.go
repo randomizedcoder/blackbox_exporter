@@ -11,6 +11,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Keep the build tags in sync with dontFragmentSupported in config/config.go.
+//
 //go:build darwin || freebsd || linux
 
 package prober
