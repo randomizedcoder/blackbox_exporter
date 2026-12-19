@@ -29,7 +29,7 @@ Write an e2e test only when the test needs:
 
 * the image: its default command, the baked-in config, running as a non-root user,
 * exporter flags and endpoints: web config, route prefix, `/-/reload`, SIGHUP, auto reload, `/logs`,
-* ICMP sockets: unprivileged sockets, the fallback to raw sockets, `dont_fragment`,
+* ICMP sockets: unprivileged sockets, the fallback to raw sockets, `dont_fragment`, path MTU (`TestICMPPathMTU`),
 * container networking: Docker's DNS, IPv6 and the fallback between IP protocols.
 
 ## Add a test
