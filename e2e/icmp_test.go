@@ -81,7 +81,18 @@ func TestICMP(t *testing.T) {
 			wantLog:    "will attempt privileged",
 			metrics:    []metricWant{{name: "probe_ip_protocol", value: 6}},
 		},
-		// Proves the raw socket path works.
+		// The raw socket the fallback uses needs privileges, so this fails as nobody.
+		{
+			prober:     "icmp",
+			name:       "raw socket as nobody",
+			exporter:   "icmp_nobody",
+			dockerArgs: []string{"--user", "nobody", "--sysctl", "net.ipv4.ping_group_range=1 0"},
+			target:     "testserver",
+			module:     `{preferred_ip_protocol: ip4}`,
+			want:       0,
+			wantLog:    "operation not permitted",
+		},
+		// Don't fragment is a socket option, so it needs no raw socket.
 		{
 			prober:  "icmp",
 			name:    "dont fragment",
@@ -92,18 +103,27 @@ func TestICMP(t *testing.T) {
 		},
 		{
 			prober:     "icmp",
-			name:       "raw socket as nobody",
+			name:       "dont fragment as nobody",
 			exporter:   "nobody",
 			dockerArgs: []string{"--user", "nobody"},
 			target:     "testserver",
 			module:     `{preferred_ip_protocol: ip4, dont_fragment: true}`,
-			want:       0,
-			wantLog:    "operation not permitted",
+			want:       1,
 		},
-		// The raw socket path rejects a packet over the MTU. This does not check the DF bit.
+		{
+			prober:     "icmp",
+			name:       "dont fragment privileged",
+			exporter:   "icmp_privileged",
+			dockerArgs: []string{"--sysctl", "net.ipv4.ping_group_range=1 0"},
+			target:     "testserver",
+			module:     `{preferred_ip_protocol: ip4, dont_fragment: true}`,
+			want:       1,
+			wantLog:    "will attempt privileged",
+		},
+		// The kernel rejects a packet over the interface MTU.
 		{
 			prober:  "icmp",
-			name:    "raw socket over mtu",
+			name:    "dont fragment over mtu",
 			target:  "testserver",
 			module:  `{preferred_ip_protocol: ip4, dont_fragment: true, payload_size: 1500}`,
 			want:    0,
@@ -122,6 +142,8 @@ const (
 //
 //	exporter --(1500)--> router --(1400)--> target
 func TestICMPPathMTU(t *testing.T) {
+	require.NoError(t, goBuild(runDir+"/pathmtu", "./pathmtu", os.Getenv("E2E_ARCH")))
+
 	// Each case runs on an unprivileged socket and on a raw socket.
 	// size is the size of the packet: payload_size is less the IP and ICMP headers.
 	onEach := func(name string, size int, dontFragment bool, c probeCase) []probeCase {
@@ -137,7 +159,7 @@ func TestICMPPathMTU(t *testing.T) {
 			c.module = fmt.Sprintf(`{preferred_ip_protocol: %s, ip_protocol_fallback: false, dont_fragment: %t, payload_size: %d}`,
 				ip.protocol, dontFragment, size-ip.headers)
 			// The test adds a route in the exporter's container.
-			c.dockerArgs = []string{"--cap-add", "NET_ADMIN"}
+			c.dockerArgs = []string{"--cap-add", "NET_ADMIN", "-v", runDir + "/pathmtu:/pathmtu:ro"}
 			out = append(out, c)
 			c.name, c.exporter = c.name+" raw", "raw"
 			c.dockerArgs = append(c.dockerArgs, "--sysctl", "net.ipv4.ping_group_range=1 0")
@@ -147,17 +169,29 @@ func TestICMPPathMTU(t *testing.T) {
 	}
 	cases := slices.Concat(
 		onEach("at path mtu", pathMTU, true, probeCase{want: 1}),
+		// The router's reply makes the exporter's kernel cache a path MTU of 1400.
 		onEach("over path mtu", 1500, true, probeCase{want: 0, wantLog: "Timeout reading from socket"}),
 		onEach("over path mtu may fragment", 1500, false, probeCase{want: 1}),
 	)
 
+	// The path now takes the packet. The prober must ignore the path MTU of 1400 the kernel cached.
+	raised := onEach("after path mtu raised", 1500, true, probeCase{want: 1})
+
 	router := startPathMTURouter(t)
-	bases := startCaseExporters(t, cases)
+	bases := startCaseExporters(t, slices.Concat(cases, raised))
 	for name := range bases {
 		exporter := project + "-" + strings.ToLower(t.Name()) + "-" + name
 		docker(t, "exec", "-u", "0", exporter, "ip", "route", "add", pathMTUTargetV4+"/32", "via", router.v4)
 	}
 	checkCases(t, bases, cases)
+	// Recovery only exercises the regression if the old MTU is still cached.
+	for name := range bases {
+		exporter := project + "-" + strings.ToLower(t.Name()) + "-" + name
+		mtu := docker(t, "exec", exporter, "/pathmtu", pathMTUTargetV4)
+		require.Equal(t, strconv.Itoa(pathMTU), strings.TrimSpace(mtu), "%s cached MTU", name)
+	}
+	router.setMTU(t, 1500)
+	checkCases(t, bases, raised)
 }
 
 type pathMTURouter struct {
