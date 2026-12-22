@@ -128,6 +128,7 @@ func TestICMP(t *testing.T) {
 			module:  `{preferred_ip_protocol: ip4, dont_fragment: true, payload_size: 1500}`,
 			want:    0,
 			wantLog: "message too long",
+			metrics: []metricWant{{name: "probe_icmp_packet_too_big", value: 1}},
 		},
 	})
 }
@@ -169,16 +170,35 @@ func TestICMPPathMTU(t *testing.T) {
 		}
 		return out
 	}
+	const (
+		tooBig     = "probe_icmp_packet_too_big"
+		nextHopMTU = "probe_icmp_next_hop_mtu_bytes"
+	)
+	success := probeCase{
+		want:          1,
+		metrics:       []metricWant{{name: tooBig, value: 0}},
+		absentMetrics: []string{nextHopMTU},
+	}
 	cases := slices.Concat(
-		onEach("at path mtu", pathMTU, true, probeCase{want: 1}),
+		onEach("at path mtu", pathMTU, true, success),
 		// The router's reply makes the exporter's kernel cache a path MTU of 1400.
-		onEach("over path mtu", pathMTU+1, true, probeCase{want: 0, wantLog: "Timeout reading from socket"}),
-		onEach("over interface mtu", 1501, true, probeCase{want: 0, wantLog: "message too long"}),
-		onEach("over path mtu may fragment", 1500, false, probeCase{want: 1}),
+		onEach("over path mtu", pathMTU+1, true, probeCase{
+			want: 0, wantLog: "Packet too big for the path", fastFailure: true,
+			metrics: []metricWant{
+				{name: tooBig, value: 1},
+				{name: nextHopMTU, value: pathMTU},
+			},
+		}),
+		onEach("over interface mtu", 1501, true, probeCase{
+			want: 0, wantLog: "message too long", fastFailure: true,
+			metrics:       []metricWant{{name: tooBig, value: 1}},
+			absentMetrics: []string{nextHopMTU},
+		}),
+		onEach("over path mtu may fragment", 1500, false, probeCase{want: 1, absentMetrics: []string{tooBig, nextHopMTU}}),
 	)
 
 	// The path now takes the packet. The prober must ignore the path MTU of 1400 the kernel cached.
-	raised := onEach("after path mtu raised", 1500, true, probeCase{want: 1})
+	raised := onEach("after path mtu raised", 1500, true, success)
 
 	router := startPathMTURouter(t)
 	bases := startCaseExporters(t, slices.Concat(cases, raised))

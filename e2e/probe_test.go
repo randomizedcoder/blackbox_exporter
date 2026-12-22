@@ -46,8 +46,10 @@ type probeCase struct {
 	module string
 	want   float64
 	// Proves the case passed or failed for the intended reason.
-	wantLog string
-	metrics []metricWant
+	wantLog       string
+	metrics       []metricWant
+	absentMetrics []string
+	fastFailure   bool // Expect failure in less than half the module timeout.
 }
 
 func (c probeCase) moduleName() string {
@@ -157,6 +159,16 @@ func checkCases(t *testing.T, bases map[string]string, cases []probeCase) {
 			require.Equal(t, c.want, got, "probe_success\nlogs:\n%s", r.logs)
 			if c.wantLog != "" {
 				require.Contains(t, r.logs, c.wantLog)
+			}
+			for _, name := range c.absentMetrics {
+				require.NotContains(t, r.metrics, name)
+			}
+			if c.fastFailure {
+				duration, ok := r.value("probe_duration_seconds", nil)
+				require.True(t, ok, "no probe_duration_seconds")
+				timeout, ok := r.value("probe_timeout_seconds", nil)
+				require.True(t, ok, "no probe_timeout_seconds")
+				require.Less(t, duration, timeout/2, "expected failure before timeout: %s", r.logs)
 			}
 			for _, m := range c.metrics {
 				v, ok := r.value(m.name, m.labels)
