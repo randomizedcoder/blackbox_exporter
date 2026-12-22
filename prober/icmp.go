@@ -150,16 +150,14 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 			srcIP = net.ParseIP("0.0.0.0")
 		}
 
-		if module.ICMP.DontFragment {
-			// If the user has set the don't fragment option we cannot use unprivileged
-			// sockets as it is not possible to set IP header level options.
-			netConn, ok, err := openRawICMP(ctx, "ip4:icmp", srcIP, dstIPAddr, logger)
+		// Outside Linux, set DF in a manually constructed IPv4 header.
+		if module.ICMP.DontFragment && runtime.GOOS != "linux" {
+			netConn, err := net.ListenPacket("ip4:icmp", srcIP.String())
 			if err != nil {
 				logger.Error("Error listening to socket", "err", err)
 				return
 			}
 			defer netConn.Close()
-			connected = ok
 
 			v4RawConn, err = ipv4.NewRawConn(netConn)
 			if err != nil {
@@ -193,6 +191,13 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 				connected = c.connected != nil
 			}
 			defer icmpConn.Close()
+
+			if module.ICMP.DontFragment {
+				if err := setDontFragment(icmpConn.IPv4PacketConn().PacketConn); err != nil {
+					logger.Error("Error setting don't fragment", "err", err)
+					return
+				}
+			}
 
 			if err := icmpConn.IPv4PacketConn().SetControlMessage(ipv4.FlagTTL, true); err != nil {
 				logger.Debug("Failed to set Control Message for retrieving TTL", "err", err)

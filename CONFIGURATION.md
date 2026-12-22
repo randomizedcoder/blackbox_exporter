@@ -401,8 +401,10 @@ validate_additional_rrs:
 # The source IP address.
 [ source_ip_address: <string> ]
 
-# Set the DF-bit in the IP-header. Only works with ip4, on *nix systems and
-# requires raw sockets (i.e. root or CAP_NET_RAW on Linux).
+# Set the IPv4 DF bit. On Linux the probe ignores the cached path MTU
+# and can use an unprivileged ICMP socket if net.ipv4.ping_group_range
+# allows the exporter's group. Otherwise it needs a raw socket, as on
+# other Unix systems.
 [ dont_fragment: <boolean> | default = false ]
 
 # The size of the payload.

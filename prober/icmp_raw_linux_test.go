@@ -232,9 +232,8 @@ func TestRawICMPDelivery(t *testing.T) {
 	}
 }
 
-// TestProbeICMPRawSocket runs whole probes of the loopback addresses. Where
-// unprivileged ICMP sockets are allowed, only the dont_fragment rows use a raw
-// socket.
+// TestProbeICMPRawSocket runs whole probes of the loopback addresses. They use
+// a raw socket only where unprivileged ICMP sockets are not allowed.
 func TestProbeICMPRawSocket(t *testing.T) {
 	rawICMPOrSkip(t)
 
