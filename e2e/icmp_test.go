@@ -133,8 +133,9 @@ func TestICMP(t *testing.T) {
 }
 
 const (
-	// From a documentation range, so it never clashes with the subnets Docker picks.
+	// From the documentation ranges, so they never clash with the subnets Docker picks.
 	pathMTUTargetV4 = "192.0.2.1"
+	pathMTUTargetV6 = "2001:db8::1"
 	pathMTU         = 1400
 )
 
@@ -144,7 +145,7 @@ const (
 func TestICMPPathMTU(t *testing.T) {
 	require.NoError(t, goBuild(runDir+"/pathmtu", "./pathmtu", os.Getenv("E2E_ARCH")))
 
-	// Each case runs on an unprivileged socket and on a raw socket.
+	// Each case runs for IPv4 and IPv6, on an unprivileged socket and on a raw socket.
 	// size is the size of the packet: payload_size is less the IP and ICMP headers.
 	onEach := func(name string, size int, dontFragment bool, c probeCase) []probeCase {
 		var out []probeCase
@@ -153,6 +154,7 @@ func TestICMPPathMTU(t *testing.T) {
 			headers                int
 		}{
 			{"ipv4", pathMTUTargetV4, "ip4", 28},
+			{"ipv6", pathMTUTargetV6, "ip6", 48},
 		} {
 			c.prober, c.target, c.exporter = "icmp", ip.target, ""
 			c.name = ip.name + " " + name
@@ -170,7 +172,8 @@ func TestICMPPathMTU(t *testing.T) {
 	cases := slices.Concat(
 		onEach("at path mtu", pathMTU, true, probeCase{want: 1}),
 		// The router's reply makes the exporter's kernel cache a path MTU of 1400.
-		onEach("over path mtu", 1500, true, probeCase{want: 0, wantLog: "Timeout reading from socket"}),
+		onEach("over path mtu", pathMTU+1, true, probeCase{want: 0, wantLog: "Timeout reading from socket"}),
+		onEach("over interface mtu", 1501, true, probeCase{want: 0, wantLog: "message too long"}),
 		onEach("over path mtu may fragment", 1500, false, probeCase{want: 1}),
 	)
 
@@ -182,29 +185,33 @@ func TestICMPPathMTU(t *testing.T) {
 	for name := range bases {
 		exporter := project + "-" + strings.ToLower(t.Name()) + "-" + name
 		docker(t, "exec", "-u", "0", exporter, "ip", "route", "add", pathMTUTargetV4+"/32", "via", router.v4)
+		docker(t, "exec", "-u", "0", exporter, "ip", "-6", "route", "add", pathMTUTargetV6+"/128", "via", router.v6)
 	}
 	checkCases(t, bases, cases)
 	// Recovery only exercises the regression if the old MTU is still cached.
 	for name := range bases {
 		exporter := project + "-" + strings.ToLower(t.Name()) + "-" + name
-		mtu := docker(t, "exec", exporter, "/pathmtu", pathMTUTargetV4)
-		require.Equal(t, strconv.Itoa(pathMTU), strings.TrimSpace(mtu), "%s cached MTU", name)
+		for _, target := range []string{pathMTUTargetV4, pathMTUTargetV6} {
+			mtu := docker(t, "exec", exporter, "/pathmtu", target)
+			require.Equal(t, strconv.Itoa(pathMTU), strings.TrimSpace(mtu), "%s cached MTU for %s", name, target)
+		}
 	}
 	router.setMTU(t, 1500)
 	checkCases(t, bases, raised)
 }
 
 type pathMTURouter struct {
-	container, v4 string
+	container, v4, v6 string
 }
 
-// setMTU sets the MTU of the router's route to the target.
+// setMTU sets the MTU of the router's routes to the target.
 func (r pathMTURouter) setMTU(t *testing.T, mtu int) {
 	t.Helper()
 	docker(t, "exec", r.container, "ip", "route", "replace", pathMTUTargetV4+"/32", "dev", "eth0", "mtu", strconv.Itoa(mtu))
+	docker(t, "exec", r.container, "ip", "-6", "route", "replace", pathMTUTargetV6+"/128", "dev", "eth0", "mtu", strconv.Itoa(mtu))
 }
 
-// startPathMTURouter starts the target and the router, with the route's MTU at pathMTU.
+// startPathMTURouter starts the target and the router, with the routes' MTU at pathMTU.
 func startPathMTURouter(t *testing.T) pathMTURouter {
 	t.Helper()
 	target, router := project+"-pathmtu-target", project+"-pathmtu-router"
@@ -222,14 +229,16 @@ func startPathMTURouter(t *testing.T) pathMTURouter {
 			}
 		})
 	}
-	run(target)
-	run(router, "--sysctl", "net.ipv4.ip_forward=1")
+	// Without duplicate address detection the new IPv6 address answers at once.
+	run(target, "--sysctl", "net.ipv6.conf.all.accept_dad=0", "--sysctl", "net.ipv6.conf.default.accept_dad=0")
+	run(router, "--sysctl", "net.ipv4.ip_forward=1", "--sysctl", "net.ipv6.conf.all.forwarding=1")
 	docker(t, "exec", target, "ip", "addr", "add", pathMTUTargetV4+"/32", "dev", "eth0")
+	docker(t, "exec", target, "ip", "-6", "addr", "add", pathMTUTargetV6+"/128", "dev", "eth0")
 
 	addrs := strings.Fields(docker(t, "inspect", "-f",
-		`{{with index .NetworkSettings.Networks "`+project+`_default"}}{{.IPAddress}}{{end}}`, router))
-	require.Len(t, addrs, 1, "router addresses")
-	r := pathMTURouter{container: router, v4: addrs[0]}
+		`{{with index .NetworkSettings.Networks "`+project+`_default"}}{{.IPAddress}} {{.GlobalIPv6Address}}{{end}}`, router))
+	require.Len(t, addrs, 2, "router addresses")
+	r := pathMTURouter{container: router, v4: addrs[0], v6: addrs[1]}
 	r.setMTU(t, pathMTU)
 	return r
 }

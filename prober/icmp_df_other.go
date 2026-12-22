@@ -21,6 +21,6 @@ import (
 )
 
 // Other systems use the raw IPv4 header path.
-func setDontFragment(net.PacketConn) error {
+func setDontFragment(net.PacketConn, bool) error {
 	return errors.ErrUnsupported
 }

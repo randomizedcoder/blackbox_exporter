@@ -19,9 +19,13 @@ import (
 	"syscall"
 )
 
-// IP_PMTUDISC_PROBE sets DF and ignores the cached path MTU so each probe tests the current path.
-func setDontFragment(c net.PacketConn) error {
+// Probe mode ignores the cached path MTU and prevents fragmentation at
+// the sender. IPv4 also sets the DF bit to prevent routers fragmenting it.
+func setDontFragment(c net.PacketConn, v6 bool) error {
 	return withFD(c, func(fd int) error {
+		if v6 {
+			return syscall.SetsockoptInt(fd, syscall.IPPROTO_IPV6, syscall.IPV6_MTU_DISCOVER, syscall.IPV6_PMTUDISC_PROBE)
+		}
 		return syscall.SetsockoptInt(fd, syscall.IPPROTO_IP, syscall.IP_MTU_DISCOVER, syscall.IP_PMTUDISC_PROBE)
 	})
 }

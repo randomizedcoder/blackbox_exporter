@@ -108,7 +108,8 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 	// Unprivileged sockets are supported on Darwin and Linux only.
 	tryUnprivileged := runtime.GOOS == "darwin" || runtime.GOOS == "linux"
 
-	if dstIPAddr.IP.To4() == nil {
+	v6 := dstIPAddr.IP.To4() == nil
+	if v6 {
 		requestType = ipv6.ICMPTypeEchoRequest
 		replyType = ipv6.ICMPTypeEchoReply
 
@@ -192,18 +193,28 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 			}
 			defer icmpConn.Close()
 
-			if module.ICMP.DontFragment {
-				if err := setDontFragment(icmpConn.IPv4PacketConn().PacketConn); err != nil {
-					logger.Error("Error setting don't fragment", "err", err)
-					return
-				}
-			}
-
 			if err := icmpConn.IPv4PacketConn().SetControlMessage(ipv4.FlagTTL, true); err != nil {
 				logger.Debug("Failed to set Control Message for retrieving TTL", "err", err)
 				hopLimitFlagSet = false
 			}
 		}
+	}
+
+	if module.ICMP.DontFragment && runtime.GOOS == "linux" {
+		var sock net.PacketConn
+		if v6 {
+			sock = icmpConn.IPv6PacketConn().PacketConn
+		} else {
+			sock = icmpConn.IPv4PacketConn().PacketConn
+		}
+		if err := setDontFragment(sock, v6); err != nil {
+			logger.Error("Error setting don't fragment", "err", err)
+			return
+		}
+	}
+	// The prober implements IPv6 dont_fragment only on Linux.
+	if module.ICMP.DontFragment && v6 && runtime.GOOS != "linux" {
+		logger.Debug("dont_fragment is not supported for IPv6 on this platform")
 	}
 
 	var dst net.Addr = dstIPAddr
@@ -319,7 +330,7 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 		var err error
 		var hopLimit float64 = -1
 
-		if dstIPAddr.IP.To4() == nil {
+		if v6 {
 			var cm *ipv6.ControlMessage
 			n, cm, peer, err = icmpConn.IPv6PacketConn().ReadFrom(rb)
 			// HopLimit == 0 is valid for IPv6, although go initialize it as 0.
