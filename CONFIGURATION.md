@@ -401,13 +401,16 @@ validate_additional_rrs:
 # The source IP address.
 [ source_ip_address: <string> ]
 
-# Set the IPv4 DF bit. On Linux the probe ignores the cached path MTU
-# and can use an unprivileged ICMP socket if net.ipv4.ping_group_range
-# allows the exporter's group. Otherwise it needs a raw socket, as on
-# other Unix systems.
+# Set the IPv4 DF bit. On Linux the probe also prevents IPv6 fragmentation
+# at the sender and ignores the cached path MTU for both protocols.
+# Linux can use an unprivileged ICMP socket if net.ipv4.ping_group_range
+# allows the exporter's group. Otherwise the probe needs a raw socket.
+# Other Unix systems require a raw socket for IPv4 and ignore this for IPv6.
 [ dont_fragment: <boolean> | default = false ]
 
-# The size of the payload.
+# The payload defaults to 28 bytes when payload_size is omitted or zero.
+# For the total packet size, add 28 bytes for IPv4 or 48 bytes for IPv6
+# to the payload size, assuming no IP options or extension headers.
 [ payload_size: <int> ]
 
 # TTL of outbound packets. Value must be in the range [0, 255]. Can be used

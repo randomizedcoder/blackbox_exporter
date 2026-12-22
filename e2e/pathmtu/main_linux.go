@@ -11,7 +11,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Command pathmtu reads the cached IPv4 path MTU in the exporter container.
+// Command pathmtu reads the cached path MTU in the exporter container.
 // BusyBox ip route get omits it. Connecting a UDP socket sends no packets.
 package main
 
@@ -24,7 +24,12 @@ import (
 )
 
 func main() {
-	conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.ParseIP(os.Args[1]), Port: 9})
+	ip := net.ParseIP(os.Args[1])
+	level, option := syscall.IPPROTO_IP, syscall.IP_MTU
+	if ip.To4() == nil {
+		level, option = syscall.IPPROTO_IPV6, syscall.IPV6_MTU
+	}
+	conn, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: ip, Port: 9})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -35,7 +40,7 @@ func main() {
 	}
 	var mtu int
 	if e := raw.Control(func(fd uintptr) {
-		mtu, err = syscall.GetsockoptInt(int(fd), syscall.IPPROTO_IP, syscall.IP_MTU)
+		mtu, err = syscall.GetsockoptInt(int(fd), level, option)
 	}); e != nil {
 		log.Fatal(e)
 	}
