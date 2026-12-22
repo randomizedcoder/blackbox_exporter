@@ -16,11 +16,13 @@ package prober
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"math/rand/v2"
 	"net"
 	"runtime"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -62,6 +64,8 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 		replyType       icmp.Type
 		icmpConn        icmpPacketConn
 		v4RawConn       *ipv4.RawConn
+		errorQueue      net.PacketConn
+		tooBigGauge     prometheus.Gauge
 		hopLimitFlagSet = true
 		// connected is true for a raw socket connected to the target.
 		connected bool
@@ -211,10 +215,22 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 			logger.Error("Error setting don't fragment", "err", err)
 			return
 		}
+		if err := enableErrorQueue(sock, v6); err != nil {
+			logger.Debug("Cannot receive ICMP errors from the socket", "err", err)
+		} else {
+			errorQueue = sock
+		}
 	}
 	// The prober implements IPv6 dont_fragment only on Linux.
 	if module.ICMP.DontFragment && v6 && runtime.GOOS != "linux" {
 		logger.Debug("dont_fragment is not supported for IPv6 on this platform")
+	}
+	if module.ICMP.DontFragment && (!v6 || runtime.GOOS == "linux") {
+		tooBigGauge = prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "probe_icmp_packet_too_big",
+			Help: "Whether the don't fragment probe was too big for the interface or the path (1) or not (0)",
+		})
+		registry.MustRegister(tooBigGauge)
 	}
 
 	var dst net.Addr = dstIPAddr
@@ -287,6 +303,9 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 		err = v4RawConn.WriteTo(header, wb, nil)
 	}
 	if err != nil {
+		if tooBigGauge != nil && errors.Is(err, syscall.EMSGSIZE) {
+			tooBigGauge.Set(1)
+		}
 		logger.Warn("Error writing to socket", "err", err)
 		return
 	}
@@ -369,12 +388,38 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 				logger.Warn("Timeout reading from socket", attrs...)
 				return
 			}
-			if connected {
+			// The pending socket error can refer to a different packet.
+			// Check the queue even if the read failed with another errno.
+			if errorQueue != nil {
+				// body.ID is 0 when the kernel chose the ID.
+				id := body.ID
+				if idUnknown {
+					id = unknownID
+				}
+				if mtu, router, ok := readTooBig(ctx, errorQueue, dstIPAddr.IP, id, body.Seq); ok {
+					headerLen := ipv4.HeaderLen
+					if v6 {
+						headerLen = ipv6.HeaderLen
+					}
+					tooBigGauge.Set(1)
+					if size := headerLen + len(wb); validNextHopMTU(mtu, size) {
+						nextHopMTUGauge := prometheus.NewGauge(prometheus.GaugeOpts{
+							Name: "probe_icmp_next_hop_mtu_bytes",
+							Help: "Next-hop MTU reported by the router that refused the don't fragment probe",
+						})
+						registry.MustRegister(nextHopMTUGauge)
+						nextHopMTUGauge.Set(float64(mtu))
+					}
+					logger.Warn("Packet too big for the path", "router", router, "mtu", mtu)
+					return
+				}
+			}
+			if connected || errorQueue != nil {
 				// The kernel reports an ICMP error about a request to the
-				// target, such as destination unreachable, as an error on the
-				// connected socket. It matches the error to the socket by
-				// address only, so it may be about another probe of the same
-				// target: keep waiting for the reply.
+				// target, such as destination unreachable, as an error on a
+				// connected socket or one with an error queue. It matches the
+				// error to the socket by address only, so it may be about
+				// another probe of the same target: keep waiting for the reply.
 				logger.Debug("ICMP error for a request to the target", "err", err)
 				icmpErr = err
 				continue
@@ -406,4 +451,13 @@ func ProbeICMP(ctx context.Context, target string, module config.Module, registr
 			return true
 		}
 	}
+}
+
+// unknownID is the ID of an echo request whose ID the kernel chose.
+const unknownID = -1
+
+// validNextHopMTU reports whether a router could have refused a packet of size bytes for the MTU it reported.
+// The value comes from the network, so anything else is not exported.
+func validNextHopMTU(mtu, size int) bool {
+	return mtu > 0 && mtu < size
 }

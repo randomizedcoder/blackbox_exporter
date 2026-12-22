@@ -396,8 +396,11 @@ func (f icmpFamily) rejectEcho(t *testing.T, ln icmpPacketConn, typ icmp.Type, c
 		}
 		quote := append(f.innerHeader(t, src, target, n), b[:min(n, 8)]...)
 		var body icmp.MessageBody = &icmp.DstUnreach{Data: quote}
-		if typ == ipv4.ICMPTypeTimeExceeded || typ == ipv6.ICMPTypeTimeExceeded {
+		switch typ {
+		case ipv4.ICMPTypeTimeExceeded, ipv6.ICMPTypeTimeExceeded:
 			body = &icmp.TimeExceeded{Data: quote}
+		case ipv6.ICMPTypePacketTooBig:
+			body = &icmp.PacketTooBig{MTU: 1280, Data: quote}
 		}
 		wb, err := (&icmp.Message{Type: typ, Code: code, Body: body}).Marshal(nil)
 		if err != nil {
@@ -433,17 +436,21 @@ func TestProbeICMPError(t *testing.T) {
 		errCode     int
 		reply       bool // an echo reply follows the error
 		logged      bool // the timeout is logged with the ICMP error
+		tooBig      bool // probe_icmp_packet_too_big is 1
 		expected    bool
 	}{
 		{description: "positive: IPv4, administratively prohibited, then a reply", family: familyV4, target: "127.0.0.2", icmp: config.ICMPProbe{IPProtocol: "ip4"}, errType: ipv4.ICMPTypeDestinationUnreachable, errCode: 13, reply: true, expected: true},
 		{description: "positive: IPv4, protocol unreachable, then a reply", family: familyV4, target: "127.0.0.2", icmp: config.ICMPProbe{IPProtocol: "ip4"}, errType: ipv4.ICMPTypeDestinationUnreachable, errCode: 2, reply: true, expected: true},
-		{description: "positive: IPv4 with dont_fragment, fragmentation needed, then a reply", family: familyV4, target: "127.0.0.2", icmp: config.ICMPProbe{IPProtocol: "ip4", DontFragment: true}, errType: ipv4.ICMPTypeDestinationUnreachable, errCode: 4, reply: true, expected: true},
+		{description: "positive: IPv4 with dont_fragment, administratively prohibited, then a reply", family: familyV4, target: "127.0.0.2", icmp: config.ICMPProbe{IPProtocol: "ip4", DontFragment: true}, errType: ipv4.ICMPTypeDestinationUnreachable, errCode: 13, reply: true, expected: true},
 		{description: "positive: IPv4, time exceeded, then a reply", family: familyV4, target: "127.0.0.2", icmp: config.ICMPProbe{IPProtocol: "ip4"}, errType: ipv4.ICMPTypeTimeExceeded, reply: true, expected: true},
 		{description: "positive: IPv6, administratively prohibited, then a reply", family: familyV6, target: "::1", icmp: config.ICMPProbe{IPProtocol: "ip6"}, errType: ipv6.ICMPTypeDestinationUnreachable, errCode: 1, reply: true, expected: true},
 		{description: "positive: IPv6, port unreachable, then a reply", family: familyV6, target: "::1", icmp: config.ICMPProbe{IPProtocol: "ip6"}, errType: ipv6.ICMPTypeDestinationUnreachable, errCode: 4, reply: true, expected: true},
 		{description: "negative: IPv4, no error and no reply", family: familyV4, target: "127.0.0.2", icmp: config.ICMPProbe{IPProtocol: "ip4"}, expected: false},
 		{description: "negative: IPv4, administratively prohibited, no reply", family: familyV4, target: "127.0.0.2", icmp: config.ICMPProbe{IPProtocol: "ip4"}, errType: ipv4.ICMPTypeDestinationUnreachable, errCode: 13, logged: true, expected: false},
-		{description: "negative: IPv4 with dont_fragment, fragmentation needed, no reply", family: familyV4, target: "127.0.0.2", icmp: config.ICMPProbe{IPProtocol: "ip4", DontFragment: true}, errType: ipv4.ICMPTypeDestinationUnreachable, errCode: 4, logged: true, expected: false},
+		{description: "negative: IPv4 with dont_fragment, administratively prohibited, no reply", family: familyV4, target: "127.0.0.2", icmp: config.ICMPProbe{IPProtocol: "ip4", DontFragment: true}, errType: ipv4.ICMPTypeDestinationUnreachable, errCode: 13, logged: true, expected: false},
+		{description: "negative: IPv4 with dont_fragment, fragmentation needed fails the probe before the reply", family: familyV4, target: "127.0.0.2", icmp: config.ICMPProbe{IPProtocol: "ip4", DontFragment: true}, errType: ipv4.ICMPTypeDestinationUnreachable, errCode: 4, reply: true, tooBig: true, expected: false},
+		{description: "negative: IPv4 with dont_fragment, fragmentation needed, no reply", family: familyV4, target: "127.0.0.2", icmp: config.ICMPProbe{IPProtocol: "ip4", DontFragment: true}, errType: ipv4.ICMPTypeDestinationUnreachable, errCode: 4, tooBig: true, expected: false},
+		{description: "negative: IPv6 with dont_fragment, packet too big, no reply", family: familyV6, target: "::1", icmp: config.ICMPProbe{IPProtocol: "ip6", DontFragment: true}, errType: ipv6.ICMPTypePacketTooBig, tooBig: true, expected: false},
 		{description: "negative: IPv6, administratively prohibited, no reply", family: familyV6, target: "::1", icmp: config.ICMPProbe{IPProtocol: "ip6"}, errType: ipv6.ICMPTypeDestinationUnreachable, errCode: 1, logged: true, expected: false},
 		{description: "corner: IPv4, host unreachable is a soft error, not reported", family: familyV4, target: "127.0.0.2", icmp: config.ICMPProbe{IPProtocol: "ip4"}, errType: ipv4.ICMPTypeDestinationUnreachable, errCode: 1, expected: false},
 		{description: "corner: IPv6, time exceeded is a soft error, not reported", family: familyV6, target: "::1", icmp: config.ICMPProbe{IPProtocol: "ip6"}, errType: ipv6.ICMPTypeTimeExceeded, expected: false},
@@ -479,7 +486,8 @@ func TestProbeICMPError(t *testing.T) {
 
 			var logs bytes.Buffer
 			logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
-			got := ProbeICMP(ctx, tc.target, config.Module{ICMP: tc.icmp}, prometheus.NewRegistry(), logger)
+			registry := prometheus.NewRegistry()
+			got := ProbeICMP(ctx, tc.target, config.Module{ICMP: tc.icmp}, registry, logger)
 			if err := <-injected; err != nil {
 				t.Fatalf("sending the ICMP error: %v", err)
 			}
@@ -492,6 +500,24 @@ func TestProbeICMPError(t *testing.T) {
 			if logged := strings.Contains(logs.String(), "icmp_err="); logged != tc.logged {
 				t.Errorf("timeout logged with the ICMP error = %v, expected %v\n%s", logged, tc.logged, logs.String())
 			}
+			if tooBig := gaugeValue(t, registry, "probe_icmp_packet_too_big") == 1; tooBig != tc.tooBig {
+				t.Errorf("probe_icmp_packet_too_big is 1 = %v, expected %v\n%s", tooBig, tc.tooBig, logs.String())
+			}
 		})
 	}
+}
+
+// gaugeValue returns the value of the gauge name in registry, or 0 if it is not registered.
+func gaugeValue(t *testing.T, registry *prometheus.Registry, name string) float64 {
+	t.Helper()
+	mfs, err := registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mf := range mfs {
+		if mf.GetName() == name && len(mf.GetMetric()) > 0 {
+			return mf.GetMetric()[0].GetGauge().GetValue()
+		}
+	}
+	return 0
 }

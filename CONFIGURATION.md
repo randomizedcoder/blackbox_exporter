@@ -406,6 +406,13 @@ validate_additional_rrs:
 # Linux can use an unprivileged ICMP socket if net.ipv4.ping_group_range
 # allows the exporter's group. Otherwise the probe needs a raw socket.
 # Other Unix systems require a raw socket for IPv4 and ignore this for IPv6.
+# With dont_fragment on IPv4 or Linux IPv6, probe_icmp_packet_too_big is 1
+# if the send fails with EMSGSIZE, or if Linux receives a matching
+# fragmentation needed or packet too big error. A matching error ends the
+# probe immediately, even if the router reports no usable MTU. Without a
+# matching error, the probe may time out. The probe exports
+# probe_icmp_next_hop_mtu_bytes only if the reported MTU is positive and
+# smaller than the packet.
 [ dont_fragment: <boolean> | default = false ]
 
 # The payload defaults to 28 bytes when payload_size is omitted or zero.
