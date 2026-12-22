@@ -387,6 +387,9 @@ type ICMPProbe struct {
 	PayloadSize        int    `yaml:"payload_size,omitempty" json:"payload_size,omitempty"`
 	DontFragment       bool   `yaml:"dont_fragment,omitempty" json:"dont_fragment,omitempty"`
 	TTL                int    `yaml:"ttl,omitempty" json:"ttl,omitempty"`
+	// Implementation is ICMPImplementationNative (also when empty) or
+	// ICMPImplementationEngine.
+	Implementation string `yaml:"implementation,omitempty" json:"implementation,omitempty"`
 }
 
 type DNSProbe struct {
@@ -608,6 +611,31 @@ func (s *ICMPProbe) UnmarshalYAML(unmarshal func(any) error) error {
 	}
 	if s.TTL > 255 {
 		return errors.New("\"ttl\" cannot exceed 255")
+	}
+
+	return validateICMPImplementation(s.Implementation, s.DontFragment, runtime.GOOS)
+}
+
+const (
+	// ICMPImplementationNative opens a socket for every probe.
+	ICMPImplementationNative = "native"
+	// ICMPImplementationEngine shares one unprivileged socket per address
+	// family between all probes, through github.com/randomizedcoder/icmpengine.
+	ICMPImplementationEngine = "icmpengine"
+)
+
+// validateICMPImplementation checks the "implementation" of an ICMP probe for
+// the operating system goos. An empty name is the native implementation.
+func validateICMPImplementation(name string, dontFragment bool, goos string) error {
+	switch name {
+	case "", ICMPImplementationNative:
+	case ICMPImplementationEngine:
+		// icmpengine only sets don't fragment on Linux.
+		if dontFragment && goos != "linux" {
+			return fmt.Errorf("\"dont_fragment\" with \"implementation: %s\" is only supported on linux", name)
+		}
+	default:
+		return fmt.Errorf("\"implementation\" must be %q or %q, got %q", ICMPImplementationNative, ICMPImplementationEngine, name)
 	}
 	return nil
 }

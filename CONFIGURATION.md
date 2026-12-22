@@ -413,6 +413,20 @@ validate_additional_rrs:
 # to determine when network routing has changed.
 [ ttl: <int> ]
 
+# The implementation of the probe.
+# "native" opens a socket for every probe. Where the system does not allow an
+# unprivileged ICMP socket, that is a raw socket, which needs root or
+# CAP_NET_RAW.
+# "icmpengine" shares one unprivileged ICMP socket per address family between
+# all probes (github.com/randomizedcoder/icmpengine), and never opens a raw
+# socket. On Linux, the group of the process must be in
+# net.ipv4.ping_group_range. With "icmpengine":
+# - "dont_fragment" is only supported on Linux.
+# - "probe_icmp_reply_hop_limit" is only reported on Linux.
+# - probes of one address at the same time, from modules with the same "ttl",
+#   "source_ip_address" and "dont_fragment", run one after the other.
+[ implementation: <string> | default = "native" ]
+
 ```
 
 ### `<grpc_probe>`
