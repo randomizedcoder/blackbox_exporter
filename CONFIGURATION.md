@@ -413,6 +413,23 @@ validate_additional_rrs:
 # to determine when network routing has changed.
 [ ttl: <int> ]
 
+# The implementation of the probe.
+# "native" opens a socket for every probe. Where the system does not allow an
+# unprivileged ICMP socket, that is a raw socket, which needs root or
+# CAP_NET_RAW.
+# "icmpengine" shares one unprivileged ICMP socket per address family between
+# all probes (github.com/randomizedcoder/icmpengine), and never opens a raw
+# socket. On Linux, the group of the process must be in
+# net.ipv4.ping_group_range. With "icmpengine":
+# - "dont_fragment" is only supported on Linux.
+# - "probe_icmp_reply_hop_limit" is only reported on Linux.
+# - a reply is only accepted if it returns the random 8 bytes that start the
+#   payload. A "payload_size" of 1 to 7 has no room for them and is not
+#   checked this way. Without "payload_size", 28 bytes are sent.
+# - an IPv4 ICMP error that does not quote those 8 bytes fails the probe at
+#   its timeout, not at once.
+[ implementation: <string> | default = "native" ]
+
 ```
 
 ### `<grpc_probe>`

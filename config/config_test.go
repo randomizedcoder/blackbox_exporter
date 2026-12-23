@@ -164,6 +164,10 @@ func TestLoadBadConfigs(t *testing.T) {
 			want:  "error parsing config file: \"ttl\" cannot exceed 255",
 		},
 		{
+			input: "testdata/invalid-icmp-implementation.yml",
+			want:  `error parsing config file: "implementation" must be "native" or "icmpengine", got "bogus"`,
+		},
+		{
 			input: "testdata/invalid-tcp-query-response-regexp.yml",
 			want:  `error parsing config file: "Could not compile regular expression" regexp=":["`,
 		},
@@ -386,5 +390,46 @@ modules:
 	}
 	if module.Websocket.HTTPClientConfig.BasicAuth.Username != "myuser" {
 		t.Errorf("Expected username 'myuser', got '%s'", module.Websocket.HTTPClientConfig.BasicAuth.Username)
+	}
+}
+
+func TestValidateICMPImplementation(t *testing.T) {
+	// The name is matched exactly, so there is no boundary to test.
+	tests := []struct {
+		description  string
+		name         string
+		dontFragment bool
+		goos         string
+		expected     string // The error, empty for none.
+	}{
+		{description: "positive: native", name: "native", goos: "linux"},
+		{description: "positive: icmpengine", name: "icmpengine", goos: "linux"},
+		{description: "positive: empty is native", name: "", goos: "linux"},
+		{description: "positive: native with dont fragment off linux", name: "native", dontFragment: true, goos: "darwin"},
+		{description: "positive: icmpengine with dont fragment on linux", name: "icmpengine", dontFragment: true, goos: "linux"},
+		{description: "positive: icmpengine without dont fragment off linux", name: "icmpengine", goos: "darwin"},
+		{
+			description: "negative: unknown name", name: "bogus", goos: "linux",
+			expected: `"implementation" must be "native" or "icmpengine", got "bogus"`,
+		},
+		{
+			description: "negative: wrong case", name: "ICMPEngine", goos: "linux",
+			expected: `"implementation" must be "native" or "icmpengine", got "ICMPEngine"`,
+		},
+		{
+			description: "corner: icmpengine with dont fragment off linux", name: "icmpengine", dontFragment: true, goos: "darwin",
+			expected: `"dont_fragment" with "implementation: icmpengine" is only supported on linux`,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.description, func(t *testing.T) {
+			var got string
+			if err := validateICMPImplementation(tc.name, tc.dontFragment, tc.goos); err != nil {
+				got = err.Error()
+			}
+			if got != tc.expected {
+				t.Errorf("validateICMPImplementation(%q, %t, %q) = %q, want %q", tc.name, tc.dontFragment, tc.goos, got, tc.expected)
+			}
+		})
 	}
 }
