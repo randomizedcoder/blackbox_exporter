@@ -129,20 +129,26 @@ func TestProbeICMPEngine(t *testing.T) {
 	}
 }
 
-// TestProbeICMPEngineSameAddress checks that probes of one address at the same
-// time wait for each other instead of failing, and leave no lock behind.
+// TestProbeICMPEngineSameAddress checks that probes of one address run at the
+// same time: all of them get their reply, and probes that get none do not hold
+// each other up.
 func TestProbeICMPEngineSameAddress(t *testing.T) {
-	const target = "127.0.0.1"
-	skipWithoutICMPEngine(t, target)
+	const live = "127.0.0.1"
+	skipWithoutICMPEngine(t, live)
 
 	tests := []struct {
 		description string
+		target      string
 		probes      int
-		expected    int // Successful probes.
+		timeout     time.Duration
+		expected    int           // Successful probes.
+		within      time.Duration // All probes are over by then.
 	}{
-		{description: "boundary: one probe", probes: 1, expected: 1},
-		{description: "positive: two probes", probes: 2, expected: 2},
-		{description: "corner: many probes", probes: 64, expected: 64},
+		{description: "boundary: one probe", target: live, probes: 1, timeout: 5 * time.Second, expected: 1, within: 2 * time.Second},
+		{description: "positive: two probes", target: live, probes: 2, timeout: 5 * time.Second, expected: 2, within: 2 * time.Second},
+		{description: "corner: many probes", target: live, probes: 200, timeout: 5 * time.Second, expected: 200, within: 2 * time.Second},
+		// One after the other, 16 probes of 300 ms each would take 4.8 s.
+		{description: "negative: probes without a reply time out together", target: "192.0.2.1", probes: 16, timeout: 300 * time.Millisecond, expected: 0, within: 2 * time.Second},
 	}
 	for _, tc := range tests {
 		t.Run(tc.description, func(t *testing.T) {
@@ -151,7 +157,7 @@ func TestProbeICMPEngineSameAddress(t *testing.T) {
 				TTL:            config.DefaultICMPTTL,
 				Implementation: config.ICMPImplementationEngine,
 			}}
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), tc.timeout)
 			defer cancel()
 
 			var (
@@ -159,9 +165,10 @@ func TestProbeICMPEngineSameAddress(t *testing.T) {
 				mu sync.Mutex
 				ok int
 			)
+			start := time.Now()
 			for range tc.probes {
 				wg.Go(func() {
-					if ProbeICMP(ctx, target, module, prometheus.NewRegistry(), promslog.NewNopLogger()) {
+					if ProbeICMP(ctx, tc.target, module, prometheus.NewRegistry(), promslog.NewNopLogger()) {
 						mu.Lock()
 						ok++
 						mu.Unlock()
@@ -173,58 +180,30 @@ func TestProbeICMPEngineSameAddress(t *testing.T) {
 			if ok != tc.expected {
 				t.Errorf("%d probes succeeded, want %d", ok, tc.expected)
 			}
-			icmpEngines.mu.Lock()
-			defer icmpEngines.mu.Unlock()
-			if n := len(icmpEngines.locks); n != 0 {
-				t.Errorf("%d address locks left, want 0", n)
+			if took := time.Since(start); took > tc.within {
+				t.Errorf("probes took %v, want at most %v", took, tc.within)
 			}
 		})
 	}
 }
 
-func TestICMPEnginePoolLock(t *testing.T) {
-	key := addrKey{addr: netip.MustParseAddr("192.0.2.1")}
-	other := addrKey{addr: netip.MustParseAddr("192.0.2.2")}
-	cancelled, cancel := context.WithCancel(context.Background())
-	cancel()
-
+func TestICMPEnginePayloadSize(t *testing.T) {
 	tests := []struct {
 		description string
-		held        *addrKey // Locked before the attempt, if set.
-		ctx         context.Context
-		key         addrKey
-		expected    bool // The attempt gets the lock.
+		configured  int
+		expected    int
 	}{
-		{description: "positive: free address", ctx: context.Background(), key: key, expected: true},
-		{description: "positive: another address is held", held: &other, ctx: context.Background(), key: key, expected: true},
-		{description: "negative: held address and the context ends", held: &key, ctx: cancelled, key: key, expected: false},
-		{description: "corner: same address on another engine", held: &addrKey{engine: engineKey{ttl: 1}, addr: key.addr}, ctx: context.Background(), key: key, expected: true},
+		{description: "positive: unset, the native implementation's size", configured: 0, expected: 28},
+		{description: "boundary: 1 byte is kept", configured: 1, expected: 1},
+		{description: "boundary: 7 bytes, too small for a nonce, is kept", configured: 7, expected: 7},
+		{description: "boundary: 8 bytes", configured: 8, expected: 8},
+		{description: "positive: 56 bytes", configured: 56, expected: 56},
+		{description: "boundary: largest payload", configured: 65507, expected: 65507},
 	}
 	for _, tc := range tests {
 		t.Run(tc.description, func(t *testing.T) {
-			pool := newICMPEnginePool()
-			if tc.held != nil {
-				unlock, err := pool.lock(context.Background(), *tc.held)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer unlock()
-			}
-
-			unlock, err := pool.lock(tc.ctx, tc.key)
-			if got := err == nil; got != tc.expected {
-				t.Fatalf("lock() error = %v, want locked = %t", err, tc.expected)
-			}
-			if unlock != nil {
-				unlock()
-			}
-
-			want := 0
-			if tc.held != nil {
-				want = 1
-			}
-			if n := len(pool.locks); n != want {
-				t.Errorf("%d address locks left, want %d", n, want)
+			if got := icmpEnginePayloadSize(tc.configured); got != tc.expected {
+				t.Errorf("icmpEnginePayloadSize(%d) = %d, want %d", tc.configured, got, tc.expected)
 			}
 		})
 	}

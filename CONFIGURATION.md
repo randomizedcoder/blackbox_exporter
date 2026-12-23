@@ -423,8 +423,11 @@ validate_additional_rrs:
 # net.ipv4.ping_group_range. With "icmpengine":
 # - "dont_fragment" is only supported on Linux.
 # - "probe_icmp_reply_hop_limit" is only reported on Linux.
-# - probes of one address at the same time, from modules with the same "ttl",
-#   "source_ip_address" and "dont_fragment", run one after the other.
+# - a reply is only accepted if it returns the random 8 bytes that start the
+#   payload. A "payload_size" of 1 to 7 has no room for them and is not
+#   checked this way. Without "payload_size", 28 bytes are sent.
+# - an IPv4 ICMP error that does not quote those 8 bytes fails the probe at
+#   its timeout, not at once.
 [ implementation: <string> | default = "native" ]
 
 ```

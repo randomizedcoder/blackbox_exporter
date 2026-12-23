@@ -34,17 +34,19 @@ type engineKey struct {
 	dontFragment bool
 }
 
-// addrKey names one destination of one engine.
-type addrKey struct {
-	engine engineKey
-	addr   netip.Addr
-}
+// icmpEngineDefaultPayloadSize is the payload of an echo request when the
+// module sets no payload_size: the size the native implementation sends. It
+// leaves room for the nonce that icmpengine puts in the payload and checks in
+// the reply, which it cannot do in a payload of less than 8 bytes.
+const icmpEngineDefaultPayloadSize = len("Prometheus Blackbox Exporter")
 
-// addrLock lets one probe at a time ping a destination: an engine refuses a
-// second ping of an address while the first is running.
-type addrLock struct {
-	held    chan struct{}
-	waiters int
+// icmpEnginePayloadSize returns the payload size to send for the module's
+// payload_size.
+func icmpEnginePayloadSize(configured int) int {
+	if configured == 0 {
+		return icmpEngineDefaultPayloadSize
+	}
+	return configured
 }
 
 // icmpEnginePool holds the engines, one per engineKey. An engine is started on
@@ -52,16 +54,12 @@ type addrLock struct {
 type icmpEnginePool struct {
 	mu      sync.Mutex
 	engines map[engineKey]*icmpengine.Engine
-	locks   map[addrKey]*addrLock
 }
 
 var icmpEngines = newICMPEnginePool()
 
 func newICMPEnginePool() *icmpEnginePool {
-	return &icmpEnginePool{
-		engines: make(map[engineKey]*icmpengine.Engine),
-		locks:   make(map[addrKey]*addrLock),
-	}
+	return &icmpEnginePool{engines: make(map[engineKey]*icmpengine.Engine)}
 }
 
 // get returns the engine for key, starting it on first use.
@@ -88,39 +86,6 @@ func (p *icmpEnginePool) get(key engineKey) (*icmpengine.Engine, error) {
 	}
 	p.engines[key] = eng
 	return eng, nil
-}
-
-// lock waits for the destination to be free, or for ctx to end. The caller
-// must call the returned function when its ping is over.
-func (p *icmpEnginePool) lock(ctx context.Context, key addrKey) (unlock func(), err error) {
-	p.mu.Lock()
-	l, ok := p.locks[key]
-	if !ok {
-		l = &addrLock{held: make(chan struct{}, 1)}
-		p.locks[key] = l
-	}
-	l.waiters++
-	p.mu.Unlock()
-
-	release := func() {
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		l.waiters--
-		if l.waiters == 0 {
-			delete(p.locks, key)
-		}
-	}
-
-	select {
-	case l.held <- struct{}{}:
-		return func() {
-			<-l.held
-			release()
-		}, nil
-	case <-ctx.Done():
-		release()
-		return nil, ctx.Err()
-	}
 }
 
 // probeICMPEngine sends one echo request through an engine from icmpEngines.
@@ -165,18 +130,8 @@ func probeICMPEngine(ctx context.Context, target string, module config.Module, r
 		logger.Error("Error starting icmpengine", "err", err)
 		return false
 	}
-	unlock, err := icmpEngines.lock(ctx, addrKey{engine: key, addr: addr})
-	if err != nil {
-		logger.Warn("Timeout waiting for another probe of the same address", "err", err)
-		return false
-	}
-	defer unlock()
 
-	var opts []icmpengine.PingOption
-	if module.ICMP.PayloadSize != 0 {
-		opts = append(opts, icmpengine.PayloadSize(module.ICMP.PayloadSize))
-	}
-	// Set after the wait for the lock, so that the wait is not added to it.
+	opts := []icmpengine.PingOption{icmpengine.PayloadSize(icmpEnginePayloadSize(module.ICMP.PayloadSize))}
 	if deadline, ok := ctx.Deadline(); ok {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
