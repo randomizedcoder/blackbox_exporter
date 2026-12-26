@@ -50,7 +50,8 @@ func icmpEnginePayloadSize(configured int) int {
 }
 
 // icmpEnginePool holds the engines, one per engineKey. An engine is started on
-// first use and keeps its two sockets until the process exits.
+// first use and lives until the process exits. It has one socket per address
+// family, and opens up to three more while probes queue for them.
 type icmpEnginePool struct {
 	mu      sync.Mutex
 	engines map[engineKey]*icmpengine.Engine

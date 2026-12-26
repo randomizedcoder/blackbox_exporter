@@ -198,7 +198,7 @@ func TestICMPEnginePayloadSize(t *testing.T) {
 		{description: "boundary: 7 bytes, too small for a nonce, is kept", configured: 7, expected: 7},
 		{description: "boundary: 8 bytes", configured: 8, expected: 8},
 		{description: "positive: 56 bytes", configured: 56, expected: 56},
-		{description: "boundary: largest payload", configured: 65507, expected: 65507},
+		{description: "boundary: largest payload", configured: 65500, expected: 65500},
 	}
 	for _, tc := range tests {
 		t.Run(tc.description, func(t *testing.T) {

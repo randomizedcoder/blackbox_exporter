@@ -1,0 +1,6 @@
+modules:
+  icmp_test:
+    prober: icmp
+    icmp:
+      implementation: icmpengine
+      payload_size: 65501

@@ -298,10 +298,11 @@ The ICMP probe requires elevated privileges to function:
 * *BSD*: root user is required.
 * *OS X*: No additional privileges are needed.
 
-With `implementation: icmpengine` in the ICMP module, all probes share one
-unprivileged ICMP socket per address family, and no raw socket is opened. On
-Linux this needs the group of the process to be in `net.ipv4.ping_group_range`,
-and no capability. See `<icmp_probe>` in [CONFIGURATION.md](CONFIGURATION.md).
+With `implementation: icmpengine` in the ICMP module, all probes share a few
+unprivileged ICMP sockets, and no raw socket is opened. On Linux this needs the
+group of the process to be in `net.ipv4.ping_group_range`, and no capability.
+See `<icmp_probe>` in [CONFIGURATION.md](CONFIGURATION.md), and the
+[performance comparison of `native` and `icmpengine`](https://github.com/randomizedcoder/icmpengine/blob/main/docs/blackbox-comparison.md#the-adaptive-engine-2026-12-26).
 
 The UNIX probe requires the process owner to have write permissions (w) to the UNIX socket,
 and access permissions (x) to the directory structure the socket resides in.

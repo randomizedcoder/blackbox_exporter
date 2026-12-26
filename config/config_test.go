@@ -168,6 +168,10 @@ func TestLoadBadConfigs(t *testing.T) {
 			want:  `error parsing config file: "implementation" must be "native" or "icmpengine", got "bogus"`,
 		},
 		{
+			input: "testdata/invalid-icmp-engine-payload-size.yml",
+			want:  `error parsing config file: "payload_size" with "implementation: icmpengine" cannot exceed 65500`,
+		},
+		{
 			input: "testdata/invalid-tcp-query-response-regexp.yml",
 			want:  `error parsing config file: "Could not compile regular expression" regexp=":["`,
 		},
@@ -394,11 +398,11 @@ modules:
 }
 
 func TestValidateICMPImplementation(t *testing.T) {
-	// The name is matched exactly, so there is no boundary to test.
 	tests := []struct {
 		description  string
 		name         string
 		dontFragment bool
+		payloadSize  int
 		goos         string
 		expected     string // The error, empty for none.
 	}{
@@ -420,15 +424,21 @@ func TestValidateICMPImplementation(t *testing.T) {
 			description: "corner: icmpengine with dont fragment off linux", name: "icmpengine", dontFragment: true, goos: "darwin",
 			expected: `"dont_fragment" with "implementation: icmpengine" is only supported on linux`,
 		},
+		{description: "boundary: icmpengine with its largest payload", name: "icmpengine", payloadSize: 65500, goos: "linux"},
+		{
+			description: "boundary: icmpengine with a payload one over its largest", name: "icmpengine", payloadSize: 65501, goos: "linux",
+			expected: `"payload_size" with "implementation: icmpengine" cannot exceed 65500`,
+		},
+		{description: "corner: native is not limited by icmpengine's largest payload", name: "native", payloadSize: 65501, goos: "linux"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.description, func(t *testing.T) {
 			var got string
-			if err := validateICMPImplementation(tc.name, tc.dontFragment, tc.goos); err != nil {
+			if err := validateICMPImplementation(tc.name, tc.dontFragment, tc.payloadSize, tc.goos); err != nil {
 				got = err.Error()
 			}
 			if got != tc.expected {
-				t.Errorf("validateICMPImplementation(%q, %t, %q) = %q, want %q", tc.name, tc.dontFragment, tc.goos, got, tc.expected)
+				t.Errorf("validateICMPImplementation(%q, %t, %d, %q) = %q, want %q", tc.name, tc.dontFragment, tc.payloadSize, tc.goos, got, tc.expected)
 			}
 		})
 	}

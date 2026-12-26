@@ -222,7 +222,7 @@ modules:
     timeout: 5s
     icmp:
       preferred_ip_protocol: "ip4"
-      # One unprivileged socket for all probes; never a raw socket.
+      # Unprivileged sockets shared by all probes; never a raw socket.
       implementation: "icmpengine"
   dns_udp_example:
     prober: dns
