@@ -423,7 +423,8 @@ validate_additional_rrs:
 # Modules that differ in "ttl", "source_ip_address" or "dont_fragment" do not
 # share sockets. On Linux, the group of the process must be in
 # net.ipv4.ping_group_range. With "icmpengine":
-# - "dont_fragment" is only supported on Linux.
+# - "dont_fragment" is only supported on Linux. It works with ip4 and ip6, and
+#   needs no raw socket.
 # - "probe_icmp_reply_hop_limit" is only reported on Linux.
 # - "payload_size" cannot exceed 65500.
 # - a reply is only accepted if it returns the random 8 bytes that start the
