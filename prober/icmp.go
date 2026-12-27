@@ -57,6 +57,10 @@ func getICMPSequence() uint16 {
 }
 
 func ProbeICMP(ctx context.Context, target string, module config.Module, registry *prometheus.Registry, logger *slog.Logger) (success bool) {
+	if module.ICMP.Implementation == config.ICMPImplementationEngine {
+		return probeICMPEngine(ctx, target, module, registry, logger)
+	}
+
 	var (
 		requestType     icmp.Type
 		replyType       icmp.Type

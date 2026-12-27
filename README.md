@@ -282,6 +282,56 @@ unbound or dnsmasq, and point the exporter's `/etc/resolv.conf` at it. The
 systemd-resolved stub (`127.0.0.53`) or NodeLocal DNSCache on Kubernetes work
 the same way.
 
+## ICMP implementations
+
+The ICMP probe has two implementations. `native` is the default and opens a
+socket for every probe. `icmpengine` shares a few sockets between all probes,
+through the [icmpengine](https://github.com/randomizedcoder/icmpengine/blob/main/README.md)
+library. It is meant for many targets, targets that are often down, and
+exporters with little CPU or memory. To use it:
+
+```yml
+modules:
+  icmp:
+    prober: icmp
+    icmp:
+      implementation: icmpengine
+```
+
+What differs, on Linux:
+
+| | `native` | `icmpengine` |
+|---|---|---|
+| Sockets | one per probe | 1 to 4 per address family, by load |
+| Privileges | `ping_group_range`, or `CAP_NET_RAW` | `ping_group_range` only |
+| `dont_fragment` | IPv4 only, needs `CAP_NET_RAW` | IPv4 and IPv6, no capability |
+| Target does not answer | fails at the timeout | fails at the timeout |
+| A router or host reports an ICMP error, such as unreachable or packet too big | ignores it, fails at the timeout | fails when the error arrives, and logs it |
+| Round-trip time ends | when the exporter reads the reply | when the kernel receives the reply |
+| Reply is matched by | sequence number and a fixed payload | sequence number and a random value in each request |
+
+Measured with an exporter on 8 CPUs, 65,000 targets and a scrape interval of 15 s:
+
+| | `native` | `icmpengine` |
+|---|---|---|
+| CPU per probe, all targets up on a LAN | 787 µs | 666 µs (15 % less) |
+| Memory, 200 ms round-trip time | 266 MB | 154 MB (42 % less) |
+| Memory, 10 % of the targets down | 1,039 MB | 511 MB (51 % less) |
+| Memory, 50 % of the targets down | 5,089 MB | 2,373 MB (53 % less) |
+| File descriptors, 50 % of the targets down | 42,993 | 21,348 (50 % less) |
+| Exporter limited to 2 CPUs | overloaded, 58 to 66 % of probes succeed | 100 % succeed |
+
+With 200 ms round-trip time, CPU use is about the same. With few targets that are
+up, either implementation will do.
+
+More about icmpengine:
+
+* [Features and design](https://github.com/randomizedcoder/icmpengine/blob/main/README.md)
+* [Comparison with the native probe](https://github.com/randomizedcoder/icmpengine/blob/main/docs/blackbox-comparison.md): method, all results and limits
+* [Benchmarks of its timeout queue](https://github.com/randomizedcoder/icmpengine/blob/main/docs/benchmarking.md)
+
+For its limits, see `<icmp_probe>` in [CONFIGURATION.md](CONFIGURATION.md).
+
 ## Permissions
 
 The ICMP probe requires elevated privileges to function:
@@ -297,6 +347,10 @@ The ICMP probe requires elevated privileges to function:
     blackbox_exporter`
 * *BSD*: root user is required.
 * *OS X*: No additional privileges are needed.
+
+With `implementation: icmpengine`, the ICMP probe never needs `CAP_NET_RAW` or
+root on Linux, only `net.ipv4.ping_group_range`. See
+[ICMP implementations](#icmp-implementations).
 
 The UNIX probe requires the process owner to have write permissions (w) to the UNIX socket,
 and access permissions (x) to the directory structure the socket resides in.
